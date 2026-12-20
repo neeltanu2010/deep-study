@@ -51,7 +51,7 @@ const txt=(w,sel)=>(w.document.querySelector(sel)||{}).textContent||'';
   const dom=boot('A');const w=dom.window,d=w.document;await sleep(200);
   console.log('sync:',txt(w,'#sync'));
   // create stock
-  typeIn(w,'#nf-name','Shilchar Technologies');typeIn(w,'#nf-tic','531201');typeIn(w,'#nf-sym','SHILCTECH');d.querySelector('#newF').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));await sleep(100);
+  d.querySelector('#newF').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));await sleep(100);
   console.log('title:',txt(w,'#titleBox h1'),'| tab today on:',d.querySelector('#v-today').classList.contains('on'));
   // full scan
   click(w,'[data-act="scan"]');await waitIdle(w);await sleep(100);
@@ -124,7 +124,7 @@ const txt=(w,sel)=>(w.document.querySelector(sel)||{}).textContent||'';
   // setup: copy/import/new stock/switch/delete
   await go(w,'setup');typeIn(w,'#s-name','Shilchar Tech');click(w,'[data-act="copyjson"]');await sleep(20);const bk=d.querySelector('#impT').value;console.log('backup length:',bk.length);
   click(w,'[data-act="prune"]');await sleep(10);
-  click(w,'[data-act="newstock"]');await sleep(20);typeIn(w,'#nf-name','Second Co');d.querySelector('#newF').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));await sleep(30);
+  click(w,'[data-act="newstock"]');await sleep(20);d.querySelector('#newF').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));await sleep(30);
   await go(w,'setup');console.log('stocks listed:',d.querySelectorAll('#v-setup [data-act="delstock"]').length);
   for(const t of ['today','brain','memory','options','expect','macro','study','plan','ask','setup']){await go(w,t);if(d.querySelector('#v-'+t+' .alert')&&/went wrong/.test(txt(w,'#v-'+t)))errors.push('render fail in empty stock tab '+t)}
   const ds=d.querySelector('#v-setup [data-act="delstock"]');click(w,ds);click(w,d.querySelector('#v-setup [data-act="delstock"]'));await sleep(30);
