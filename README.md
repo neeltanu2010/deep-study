@@ -82,3 +82,5 @@ Both test files should end with `ERRORS: 0`.
 ## Disclaimer
 
 A research and paper-trading tool, not investment advice. AI answers and AI-found price moves can be wrong; check the source links. Option trades in the app are simulated only.
+
+_Deploy note: Cloudflare builds this repo with `npx wrangler deploy` (see wrangler.jsonc)._
