@@ -1,6 +1,6 @@
 const {JSDOM,VirtualConsole}=require('jsdom');
 const fs=require('fs');
-const html=fs.readFileSync(require('path').join(__dirname,'..','index.html'),'utf8');
+const html=fs.readFileSync(require('path').join(__dirname,'..','public','index.html'),'utf8');
 const errors=[];
 const D2=n=>String(n).padStart(2,'0');const ymd=d=>d.getFullYear()+'-'+D2(d.getMonth()+1)+'-'+D2(d.getDate());
 const ago=n=>{const d=new Date();d.setDate(d.getDate()-n);return ymd(d)};

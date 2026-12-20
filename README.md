@@ -2,7 +2,18 @@
 
 A one-stock research app for studying BSE Ltd (NSE: BSE), the company that runs the Bombay Stock Exchange, in great depth: learning from every event and paper-trading its own decisions.
 
-The whole app is one file: `index.html`. It runs as a Claude artifact, where it uses Claude for AI research (with web search) and a cloud database for storage. Opened anywhere else, it still works, but saves on that device only and has no AI.
+The whole app is one file: `public/index.html`. It runs in two ways:
+
+- **As a Claude artifact**: uses Claude for AI research (with web search) and a cloud database. This is the main app, and the daily and weekly email tasks work with it.
+- **On Cloudflare** (`src/worker.js` + `wrangler.jsonc`): a small Worker serves the page and passes AI requests to the Claude API with your own key. Data is saved on the device only, and the email tasks do not see it.
+
+### Cloudflare setup
+
+1. Deploy this repo as a Worker with assets (`npx wrangler deploy`, or connect the repo in Cloudflare).
+2. In Cloudflare: your Worker, Settings, Variables and Secrets. Add two **secrets**: `ANTHROPIC_API_KEY` (your Claude API key) and `APP_PASSWORD` (any password you choose; it stops other people using your key).
+3. Open the site. The first AI action asks for the password once and remembers it on that device. Each device keeps its own data, so use Setup, Backup to move data.
+
+Never put the API key in the code or in chat.
 
 ## What it does
 

@@ -103,6 +103,34 @@ footer{border-top:1px solid var(--line);padding:18px 0 60px;color:var(--mute);fo
 <div id="modal" hidden></div><div id="toast" role="status"></div><div id="busy" hidden></div>
 
 <script>
+/* Standalone mode (Cloudflare): when not inside a Claude artifact, give the app a small
+   claude.use('sample') that talks to this site's /api/ai Worker. Storage stays on this device. */
+(function(){
+  if(self.claude||typeof fetch!=='function')return;
+  const K='deepstudy:pw',C='deepstudy:calls';
+  const bump=()=>{try{localStorage.setItem(C,String((+localStorage.getItem(C)||0)+1))}catch(e){}};
+  self.deepstudyCalls=()=>{try{return +localStorage.getItem(C)||0}catch(e){return 0}};
+  async function call(prompt,opts){
+    opts=opts||{};
+    let pw='';try{pw=localStorage.getItem(K)||''}catch(e){}
+    if(!pw){pw=(self.prompt&&self.prompt('Enter your app password (the APP_PASSWORD you set in Cloudflare):'))||'';if(!pw){const e=new Error('An app password is needed to use AI.');e.code='password_needed';throw e}}
+    if(opts.onText)try{opts.onText({text:'Thinking...'})}catch(e){}
+    let r;try{r=await fetch('/api/ai',{method:'POST',headers:{'content-type':'application/json','x-app-key':pw},body:JSON.stringify({prompt:prompt,webSearch:!!opts.webSearch})})}catch(e){throw new Error('Could not reach the AI service.')}
+    const t=await r.text();let d=null;try{d=JSON.parse(t)}catch(e){}
+    if(!d){throw new Error('The AI service sent an unreadable answer.')}
+    if(d.error){const e=new Error(d.error);e.code=d.code;if(d.code==='bad_password'){try{localStorage.removeItem(K)}catch(_){}}throw e}
+    try{localStorage.setItem(K,pw)}catch(e){}
+    bump();return d;
+  }
+  self.claude={use:async function(n){
+    if(n==='db')return null;
+    if(n!=='sample')return null;
+    try{const r=await fetch('/api/status');const s=await r.json();if(!s||!s.ok||!s.ai)return null}catch(e){return null}
+    const f=async function(p,o){return call(p,o)};f.limits=async function(){return{webSearch:true}};return f}};
+  self.claude.standalone=true;
+})();
+</script>
+<script>
 {
 /* ---------- small helpers ---------- */
 const $=s=>document.querySelector(s);
@@ -475,7 +503,7 @@ function renderNewForm(){$('#heroDetail').innerHTML=`<form id="newF" class="newf
 
 /* ---------- Today ---------- */
 function renderToday(){const v=$('#v-today'),s=cur();if(!s){v.innerHTML='<h2>Begin</h2><p>Add your stock above. Everything else lights up after that.</p>';return}const m=s.main;
-  const first=!s.news.length&&!s.events.length&&!s.snaps.length;const aiNote=P.aiState==='off'?'<div class="alert">AI features are off in this view. Open the app on claude.ai while signed in to use news, scans and the analyst.</div>':(P.aiState==='on'&&!P.aiWeb?'<div class="alert">Web search is not available for AI here, so answers come from Claude\'s memory and may be out of date.</div>':'');
+  const first=!s.news.length&&!s.events.length&&!s.snaps.length;const aiNote=P.aiState==='off'?'<div class="alert">AI features are off in this view. '+(self.claude&&self.claude.standalone?'In Cloudflare, add the secrets ANTHROPIC_API_KEY and APP_PASSWORD (Settings, Variables and Secrets), then reload.':'Open the app on claude.ai while signed in to use news, scans and the analyst.')+'</div>':(P.aiState==='on'&&!P.aiWeb?'<div class="alert">Web search is not available for AI here, so answers come from Claude\'s memory and may be out of date.</div>':'');
   const alerts=[];const live=s.news.filter(n=>n.status!=='dismissed');
   live.filter(n=>n.threat&&daysBetween(n.date||today(),today())<=45).slice(0,3).forEach(n=>alerts.push(`<div class="alert"><b>Kill-criteria warning:</b> ${esc(n.threat)} <span class="sm">(${esc(n.headline)})</span></div>`));
   const due=live.filter(n=>(n.status==='tracking'||n.status==='saved')&&!n.actual&&daysBetween(n.date||today(),today())>=2);if(due.length)alerts.push(`<div class="alert info"><b>${due.length} outcome${due.length>1?'s':''} to record.</b> Recording what really happened is how the app learns. Use “Run daily cycle” or the “Record outcome” button on each item.</div>`);
@@ -709,7 +737,7 @@ function renderSetup(){const v=$('#v-setup'),s=cur();const st=Object.values(ST.s
   <h2>Your stocks</h2>${st.map(x=>`<div class="rule btns" style="justify-content:space-between"><span><b>${esc(x.main.name)}</b> <span class="mute sm">${esc(x.main.ticker)} · ${x.events.length} events · ${x.news.length} news</span></span><span class="btns" style="margin:0">${x.main.id!==ST.cur?`<button class="btn s" data-act="switch" data-id="${esc(x.main.id)}">Open</button>`:'<span class="tag">Open now</span>'}<button class="btn s red" data-act="delstock" data-id="${esc(x.main.id)}">${UI.del===x.main.id?'Tap again: delete everything':'Delete'}</button></span></div>`).join('')||'<p class="mute">None yet.</p>'}
   <div class="btns"><button class="btn" data-act="newstock">Add another stock</button></div>
   <h2>Backup</h2><p class="sm">Copy everything about this stock as text, or paste a backup to restore it.</p>${s?`<div class="btns"><button class="btn" data-act="copyjson">Copy backup</button><button class="btn ghost" data-act="prune">Remove dismissed news</button></div>`:''}<textarea id="impT" placeholder="Paste a backup here" style="min-height:70px"></textarea><div class="btns"><button class="btn" data-act="importjson">Restore from pasted backup</button></div>
-  <h2>Status</h2><p class="sm">Storage: <b>${P.db?'cloud (synced across your devices)':P.dbState==='wait'?'connecting…':'this device only'}</b> · AI: <b>${P.aiState==='on'?'on':P.aiState==='wait'?'connecting…':'off'}</b> · Web search for AI: <b>${P.aiWeb?'on':'off'}</b></p>`}
+  <h2>Status</h2><p class="sm">Storage: <b>${P.db?'cloud (synced across your devices)':P.dbState==='wait'?'connecting…':'this device only'}</b> · AI: <b>${P.aiState==='on'?'on'+(self.deepstudyCalls?' ('+self.deepstudyCalls()+' calls on this device)':''):P.aiState==='wait'?'connecting…':'off'}</b> · Web search for AI: <b>${P.aiWeb?'on':'off'}</b></p>`}
 
 /* ---------- router ---------- */
 function renderTabs(){$('#tabs').innerHTML=TABS.map(([k,l])=>`<a href="#${k}" class="${UI.tab===k?'on':''}"${UI.tab===k?' aria-current="page"':''}>${l}</a>`).join('')}
