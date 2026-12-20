@@ -27,7 +27,7 @@ pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere}html{scroll-padding-top:
 #titleBox{padding:18px 16px 4px}#titleBox .sub{color:var(--mute);margin-top:8px}.lede{font-size:18px;max-width:62ch;color:var(--mute)}
 </style>
 <header class="top">
-<div class="wrap hd"><div class="brand">Deep <span>Study</span></div><select id="stockSel" aria-label="Choose stock"></select><span id="sync" class="sync">Starting…</span><claude-share></claude-share></div>
+<div class="wrap hd"><div class="brand">Deep <span>Study</span> <span class="sync" style="color:var(--mute)">· BSE</span></div><select id="stockSel" aria-label="Choose stock"></select><span id="sync" class="sync">Starting…</span><claude-share></claude-share></div>
 <div class="wrap" id="titleBox"><h1>Study one stock until you know it better than the market does.</h1></div>
 </header>
 
@@ -179,7 +179,7 @@ function defaults(m){
   m.plan=Object.assign({thesis:'',variant:'',kill:'',premortem:'',entry:'',target:'',stop:'',size:'',horizon:'',maxLoss:'',mos:'30'},m.plan||{});
   m.rdcf=Object.assign({price:'',e0:'',r:'12',n:'10',tg:'5',mine:''},m.rdcf||{});
   m.opt=Object.assign({spot:'',lot:'',step:'',days:'30',iv:'',r:'6.5',crush:'30',ivLevel:'normal',view:'up',timing:'before',myMove:'',callP:'',putP:'',expiry:'',scenario:'',legs:[],strat:'',ivAt:''},m.opt||{});if(!Array.isArray(m.opt.legs))m.opt.legs=[];
-  m.auto=Object.assign({on:true,thr:'1.5',hz:'1w',iv:'35',crush:'30'},m.auto||{});if(m.symbol==null)m.symbol='';if(m.band==null)m.band='';
+  m.auto=Object.assign({on:true,thr:'1.5',hz:'1w',iv:'35',crush:'30'},m.auto||{});if(m.symbol==null)m.symbol='';if(m.band==null)m.band='';m.exchange='BSE';
   ['mastery'].forEach(k=>{if(!m[k]||typeof m[k]!=='object')m[k]={}});
   ['calendar','quiz','days','kpis'].forEach(k=>{if(!Array.isArray(m[k]))m[k]=[]});
   return m}
@@ -232,7 +232,7 @@ async function ai(prompt,{web=false,tier='default',status}={}){
   return{data:parseJSON(text),text,sources:(r&&Array.isArray(r.sources)?r.sources:[]).map(x=>({url:safeUrl(x&&x.url),title:String(x&&x.title||'')})).filter(x=>x.url)}}
 async function act(btn,label,fn){if(btn){if(btn.disabled)return;btn.disabled=true;btn.dataset.t=btn.textContent;btn.textContent=label+'…'}
   try{await withBusy(label,fn)}catch(e){toast((e&&e.message)||String(e))}finally{if(btn&&btn.isConnected){btn.disabled=false;btn.textContent=btn.dataset.t||btn.textContent}}}
-const isBSE=m=>(m.exchange||'BSE')==='BSE';
+const isBSE=m=>true;
 const bseCode=m=>String(m.ticker||'').replace(/\D/g,'');
 const who=m=>isBSE(m)?`${m.name} (listed on BSE${bseCode(m)?', BSE scrip code '+bseCode(m):''}${m.symbol?', symbol '+m.symbol:''}${m.sector?', '+m.sector:''})`:`${m.name} (${m.ticker||'no ticker'}, ${m.exchange}${m.sector?', '+m.sector:''})`;
 const bseHint=m=>isBSE(m)?` Check BSE corporate announcements (bseindia.com${bseCode(m)?', scrip code '+bseCode(m):''}) for filings: results, board meetings, orders, shareholding and pledges, bulk and block deals, and BSE surveillance actions (ASM or GSM stage, price band or circuit changes, group changes such as T or Z).`:'';
@@ -436,7 +436,7 @@ const surpS=x=>`<span class="surp ${esc(x||'neutral')}">${esc(SURP[x]||SURP.neut
 
 /* ---------- rendering: header, hero, stats ---------- */
 function renderTop(){const sel=$('#stockSel');sel.innerHTML=Object.values(ST.stocks).map(x=>`<option value="${esc(x.main.id)}"${x.main.id===ST.cur?' selected':''}>${esc(x.main.ticker||x.main.name)}</option>`).join('')+'<option value="__new">+ New stock</option>';if(!cur())sel.value='__new';
-  const s=cur(),tb=$('#titleBox');if(!s){tb.innerHTML=`<h1>Study one stock until you know it better than the market does.</h1><p class="lede">Name the stock you want to master. The app gathers news with its expected price impact, remembers how the price reacted to every event, learns from its own wrong calls, backtests and paper-trades its decisions, and tracks what the market expects.</p>`;return}
+  const s=cur(),tb=$('#titleBox');if(!s){tb.innerHTML=`<h1>Study one BSE stock until you know it better than the market does.</h1><p class="lede">Name the BSE-listed stock you want to master. The app gathers news with its expected price impact, remembers how the price reacted to every event, learns from its own wrong calls, backtests and paper-trades its decisions, and tracks what the market expects.</p>`;return}
   const m=s.main,ls=latestSnap(s);const code=isBSE(m)?`BSE ${esc(bseCode(m)||m.ticker||'')}${m.symbol?' · '+esc(m.symbol):''}`:`${esc(m.ticker)} · ${esc(m.exchange)}`;const rs=rowsFor(s,'stock'),lr=rs[rs.length-1];
   const px=lr&&(!ls||!ls.asOf||lr[0]>=ls.asOf)?` · <b>${money(lr[1],m)}</b> <span class="sm">(close ${fmtD(lr[0])})</span>`:ls&&num(ls.price)!=null?` · <b>${money(ls.price,m)}</b> <span class="sm">(${fmtD(ls.asOf||ls.at)})</span>`:'';
   tb.innerHTML=`<h1>${esc(m.name)}</h1><p class="sub">${code}${m.sector?' · '+esc(m.sector):''}${px}${ls&&ls.mood?` · crowd mood <b>${esc(ls.mood)}</b>`:''}</p>`}
@@ -701,7 +701,7 @@ function contextText(s){const m=s.main,ls=latestSnap(s),b=brain(s),ls2=liveStats
 
 /* ---------- Setup ---------- */
 function renderSetup(){const v=$('#v-setup'),s=cur();const st=Object.values(ST.stocks);
-  const prof=s?`<h2>Stock profile</h2><div class="grid2">${[['name','Company name'],['ticker',isBSE(s.main)?'BSE scrip code':'Ticker'],['symbol','Symbol'],['sector','Sector']].map(([k,l])=>`<div class="field"><label for="s-${k}">${l}</label><input id="s-${k}" data-bind="${k}" value="${esc(s.main[k])}"></div>`).join('')}<div class="field"><label for="s-idx">Compare with index</label><input id="s-idx" list="idxList" data-bind="index" value="${esc(s.main.index)}"><datalist id="idxList">${BSEIDX.map(x=>`<option value="${x}">`).join('')}</datalist></div><div class="field"><label for="s-band">Price band (circuit)</label><select id="s-band" data-bind="band">${[['','Not sure'],['20','20%'],['10','10%'],['5','5%'],['2','2%']].map(([v,l])=>`<option value="${v}"${String(s.main.band)===v?' selected':''}>${l}</option>`).join('')}</select></div><div class="field"><label for="s-ex">Exchange</label><select id="s-ex" data-bind="exchange">${['BSE','NSE','NYSE','NASDAQ','Other'].map(x=>`<option${s.main.exchange===x?' selected':''}>${x}</option>`).join('')}</select></div></div>`:'';
+  const prof=s?`<h2>Stock profile</h2><div class="grid2">${[['name','Company name'],['ticker','BSE scrip code'],['symbol','Symbol'],['sector','Sector']].map(([k,l])=>`<div class="field"><label for="s-${k}">${l}</label><input id="s-${k}" data-bind="${k}" value="${esc(s.main[k])}"></div>`).join('')}<div class="field"><label for="s-idx">Compare with index</label><input id="s-idx" list="idxList" data-bind="index" value="${esc(s.main.index)}"><datalist id="idxList">${BSEIDX.map(x=>`<option value="${x}">`).join('')}</datalist></div><div class="field"><label for="s-band">Price band (circuit)</label><select id="s-band" data-bind="band">${[['','Not sure'],['20','20%'],['10','10%'],['5','5%'],['2','2%']].map(([v,l])=>`<option value="${v}"${String(s.main.band)===v?' selected':''}>${l}</option>`).join('')}</select></div></div><p class="sm mute">This app studies BSE-listed stocks only. Prices, filings and comparisons all use BSE.</p>`:'';
   const ser=k=>{const r=s&&s.series[k]?.rows;return r&&r.length?`${r.length} days, ${fmtD(r[0][0])} to ${fmtD(r[r.length-1][0])}`:'none loaded'};
   v.innerHTML=`${prof}${s?`<h2>Daily price data</h2><p class="sm">Prices make every event move exact (next day, 1 week, 1 month, run-up before, and vs the index). On bseindia.com, open the company page, go to its historical prices (stock price archive), pick the dates and download the CSV. For ${esc(s.main.index||'the index')}, use bseindia.com → Indices → historical data. Investing.com and Yahoo Finance files also work. Columns needed: a date and a close. Daily closes from the auto-update and “Update prices” are added on top (${s.quotes.length} stored so far).</p>
   <div class="cols"><div class="field"><label for="f-stock">Stock prices (${esc(ser('stock'))})</label><input type="file" id="f-stock" accept=".csv,.txt,text/csv"><textarea id="t-stock" placeholder="…or paste CSV text here" style="min-height:70px;margin-top:6px"></textarea><button class="btn s" data-act="pimp" data-k="stock" style="margin-top:6px">Load pasted stock prices</button></div>
