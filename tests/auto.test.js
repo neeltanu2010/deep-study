@@ -81,7 +81,7 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   ok(Array.isArray(main.learnLog) && main.learnLog.length >= 1 && main.learnLog.slice(-1)[0].date === D, 'learning diary has today');
   ok(mails.length === 0 && r.email && r.email.sent === false, 'no email until email is set up');
   ok(yahoo.length === 2 && docs.includes('stocks/BSE/series/stock') && docs.includes('stocks/BSE/series/index'), 'price history imported for the stock and the index');
-  ok(s.studied && s.studied.length === 2, 'studied 2 things by itself: ' + (s.studied || []).join('; '));
+  ok(s.studied && s.studied.length === 4, 'the weekly study did 4 things by itself: ' + (s.studied || []).join('; '));
   ok(typeof main.learnLog.slice(-1)[0].score === 'number' && main.learnLog.slice(-1)[0].parts.length === 7, 'readiness score and its 7 parts saved in the learning diary (' + main.learnLog.slice(-1)[0].score + '/100)');
   ok(/READINESS SCORE: [\d.]+\/100/.test(r.report.email.text) && /WHAT THE CLOUD DID TODAY/.test(r.report.email.text) && /EVERYTHING SO FAR/.test(r.report.email.text), 'master email has the readiness score, what the cloud did today, and everything so far');
   ok(r.report.email && /WHAT IT LEARNED TODAY/.test(r.report.email.text) && /HOW IT WILL DO BETTER TOMORROW/.test(r.report.email.text), 'report has the learning sections');
@@ -99,7 +99,13 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   r = await run('close');
   ok(mails.length === 2 && /8:41 am before the open: done/.test(mails[1].text) && /record high/.test(mails[1].text), 'next master email includes the 8:41 run, its news and trades');
   // keep running: the study queue empties by itself
-  for (let i = 0; i < 25; i++) await run('pre');
+  // study is weekly: a run in the same week studies nothing more
+  r = await run('close');
+  ok(!(r.report.stocks[0].studied || []).length, 'no second study in the same week');
+  // pretend a week passes before each run (and lift the daily money limit for this loop)
+  D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('max_usd_day','1000')").run();
+  const newWeek = () => { const x = JSON.parse(D1.raw.prepare("SELECT data FROM docs WHERE path='stocks/BSE'").get().data); delete x.studyWeek; put('stocks/BSE', x); };
+  for (let i = 0; i < 20; i++) { newWeek(); await run('close'); }
   const m2 = JSON.parse(D1.raw.prepare("SELECT data FROM docs WHERE path='stocks/BSE'").get().data);
   const notes = Object.keys(m2.studyNotes || {}).length, dos = Object.keys(m2.dossier || {}).length;
   ok(dos === 11 && notes >= 19 && m2.plan.kill && num(m2.rdcf.mine) === 15, `all study work done by itself: ${dos} dossier sections, ${notes} study notes, plan and growth view`);
@@ -108,6 +114,12 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   // run log
   const runs = await (await W.fetch(new Request('https://x.example/api/runs', { headers: { 'x-app-key': 'pw' } }), env)).json();
   ok(runs.runs.length === 15 && runs.runs.every(x => x.ok), 'run history kept (last ' + runs.runs.length + ')');
+  // money: the daily limit stops new AI calls, and the email shows the spend
+  D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('max_usd_day','0')").run();
+  const nCalls = calls.length; r = await run('close');
+  ok(r.ok && calls.length === nCalls && !(r.report.errors || []).length, 'daily money limit: no AI call, run still finishes');
+  ok(/daily limit/.test(mails[mails.length - 1].text) && /limit was reached/.test(mails[mails.length - 1].text), 'email shows the money spent and that the limit was reached');
+  D1.raw.prepare("DELETE FROM config WHERE k='max_usd_day'").run();
   // scheduled: the right job by hour
   let p = null; const ctx = { waitUntil: x => { p = x; } };
   await W.scheduled({ scheduledTime: Date.UTC(2026, 11, 22, 18, 17) }, env, ctx); await p;
@@ -117,6 +129,6 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   const before = D1.raw.prepare('SELECT COUNT(*) n FROM docs').get().n;
   r = await run('close');
   ok(D1.raw.prepare('SELECT COUNT(*) n FROM docs').get().n >= before, 'data kept when Claude is down');
-  ok(mails.length === 3 && /PROBLEMS TODAY/.test(mails[2].text), 'master email still sent, listing the problems, when steps fail');
+  ok(mails.length > 3 && /PROBLEMS TODAY/.test(mails[mails.length - 1].text), 'master email still sent, listing the problems, when steps fail');
   console.log('\nERRORS:', errors.length); process.exit(errors.length ? 1 : 0);
 })().catch(e => { console.log('CRASH', e); process.exit(1); });

@@ -184,3 +184,9 @@ Every result feeds the next forecast or bet: study notes and the best-chosen les
 
 ## One day's move is shared
 Repeated news counts once, and a day's price move is split among that day's items by how important each looked beforehand. For moves of 3%+ the after-close run looks up what the press said caused it (`main.causes`) and uses those shares; an unexplained part teaches nobody. Items that did not drive the day are not marked as mistakes. Nothing is deleted: repeats stay visible in Memory with a note. The backtest makes one trade per day.
+
+## Keeping the Claude bill low
+- Simple look-ups (news, practice news, calendar, macro, prices, KPI numbers, quiz) use a low-cost model (Haiku); judging work (red team, lessons, causes, playbook, study notes) uses the main model. If the low-cost model fails, the main one answers.
+- At most 2 web searches in one call. Study runs once a week (up to 4 jobs); practice-stock news once a day, practice lessons once a week.
+- Daily spend limit: $0.50 by default (config `max_usd_day` in D1). When it is reached, new AI calls wait for the next day; prices, option data, filings and scoring go on. Calls from the open app count too.
+- The daily email shows the estimated money spent today and this month (`spend:YYYY-MM-DD` in config).

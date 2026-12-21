@@ -9,6 +9,10 @@ import { runApp } from './headless.js';
 const MODELS = ['claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-opus-5-5']; // first one that the API accepts
 const MAX_BODY = 400000;      // characters of prompt we accept
 const MAX_TOKENS = 6000;
+const CHEAP_MODEL = 'claude-haiku-5-5'; // simple look-ups (news, calendar, prices...); the main models are used if it fails
+const CHEAP_MAX_TOKENS = 12000;         // its thinking counts toward this, so it needs more room (its tokens are cheap)
+const MAX_SEARCHES = 2;                 // web searches allowed in one call
+const DAY_LIMIT_USD = 0.5;              // default daily spend limit (config max_usd_day changes it)
 const AI_FETCH_LIMIT = 36;    // a run starts no new AI call after this many requests to Claude (Cloudflare free plan: 50 outside requests per run)
 const bytes = t => new TextEncoder().encode(t).length; // D1 limits rows in bytes, not characters
 
@@ -31,6 +35,26 @@ function toMessages(prompt) {
   return [];
 }
 
+/* ---------- money spent on Claude: estimated from the token counts of every answer ----------
+   Kept in millionths of a dollar, one row per India day (config spend:YYYY-MM-DD). */
+function costMicro(model, u = {}) {
+  const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), output = u.output_tokens || 0;
+  const searches = (u.server_tool_use && u.server_tool_use.web_search_requests) || 0;
+  const [pi, po] = /haiku-5/.test(model) ? (input > 100000 ? [0.5, 2.5] : [0.1, 0.5]) : /haiku/.test(model) ? [1, 5] : /sonnet/.test(model) ? [2, 10] : /opus/.test(model) ? [4, 20] : [10, 50];
+  return Math.round(input * pi + output * po + searches * 10000);
+}
+const usd = micro => '$' + (micro / 1e6).toFixed(2);
+async function dayLimit(env) { const v = parseFloat(await cfg(env, 'max_usd_day')); return Math.round((Number.isFinite(v) && v >= 0 ? v : DAY_LIMIT_USD) * 1e6); }
+const spentToday = async env => +(await cfg(env, 'spend:' + indiaDay()) || 0);
+async function addSpend(env, micro) {
+  if (micro > 0) await env.DB.prepare('INSERT INTO config (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) + CAST(?2 AS INTEGER) AS TEXT)').bind('spend:' + indiaDay(), String(micro)).run();
+}
+async function spentMonth(env) {
+  const r = (await env.DB.prepare('SELECT v FROM config WHERE k LIKE ?').bind('spend:' + indiaDay().slice(0, 7) + '-%').all()).results || [];
+  return r.reduce((t, x) => t + (+x.v || 0), 0);
+}
+const limitMsg = lim => `Today's Claude spend limit (${usd(lim)}) is used up; the rest waits for tomorrow.`;
+
 let MODEL_OK = null;
 const WEB_TOOLS = ['web_search_20250305', 'web_search_20260209'];
 // Fetch with a time limit, so one slow answer can never block a whole run.
@@ -48,12 +72,12 @@ async function discoverModel(env, ctr) {
   } catch (e) { return null; }
 }
 const isBilling = d => !!(d && d.error && (d.error.type === 'billing_error' || /credit balance|billing/i.test(d.error.message || '')));
-async function callClaude(env, messages, web, ctr) {
+async function callClaude(env, messages, web, ctr, cheap) {
   let last = null;
   if (!MODEL_OK && env.DB) { try { MODEL_OK = await cfg(env, 'model'); } catch (e) {} }
   const tryModel = async (model, tool) => {
-    const body = { model, max_tokens: MAX_TOKENS, messages };
-    if (web) body.tools = [{ type: tool, name: 'web_search', max_uses: 6, ...(web.domains ? { allowed_domains: web.domains } : {}) }];
+    const body = { model, max_tokens: model === CHEAP_MODEL ? CHEAP_MAX_TOKENS : MAX_TOKENS, messages };
+    if (web) body.tools = [{ type: tool, name: 'web_search', max_uses: MAX_SEARCHES, ...(web.domains ? { allowed_domains: web.domains } : {}) }];
     let r;
     try {
       r = await timedFetch('https://api.anthropic.com/v1/messages', {
@@ -63,10 +87,21 @@ async function callClaude(env, messages, web, ctr) {
       }, 240000, ctr);
     } catch (e) { return { r: { ok: false, status: 504 }, data: { error: { message: 'Claude took too long to answer.' } } }; }
     const data = await r.json().catch(() => ({}));
+    if (ctr && data.usage) ctr.usd = (ctr.usd || 0) + costMicro(model, data.usage);
     return { r, data };
   };
   const notFound = x => x.r.status === 404 || (x.data && x.data.error && x.data.error.type === 'not_found_error');
   const toolRefused = x => x.r.status === 400 && /tool|web_search/i.test(JSON.stringify(x.data || {}));
+  if (cheap) {
+    for (const tool of web ? WEB_TOOLS : [null]) {
+      last = await tryModel(CHEAP_MODEL, tool);
+      if (web && toolRefused(last)) continue;
+      break;
+    }
+    // answered, out of credit, or only busy: done. Refused for another reason: use a main model
+    if (last.r.ok) { if (ctr) ctr.cheap = (ctr.cheap || 0) + 1; return last; }
+    if (isBilling(last.data) || [401, 429, 500, 502, 503, 504, 529].includes(last.r.status)) return last;
+  }
   const list = [...new Set([MODEL_OK, ...MODELS].filter(Boolean))];
   for (const model of list) {
     for (const tool of web ? WEB_TOOLS : [null]) {
@@ -86,13 +121,13 @@ async function callClaude(env, messages, web, ctr) {
 }
 
 // One full answer from Claude: model fallback, web search (dropped if refused), and continuing a paused turn.
-async function askClaude(env, messages, wantWeb, ctr) {
+async function askClaude(env, messages, wantWeb, ctr, cheap) {
   let msgs = messages, web = wantWeb, blocks = [];
   const usage = { input: 0, output: 0, searches: 0 };
   for (let turn = 0; turn < 4; turn++) {
-    let { r, data } = await callClaude(env, msgs, web, ctr);
-    if (!r.ok && web && web.domains && r.status === 400 && !isBilling(data)) { web = true; ({ r, data } = await callClaude(env, msgs, true, ctr)); } // official-sites-only search refused: normal search
-    if (!r.ok && web && r.status === 400 && !isBilling(data)) { web = false; ({ r, data } = await callClaude(env, msgs, false, ctr)); }
+    let { r, data } = await callClaude(env, msgs, web, ctr, cheap);
+    if (!r.ok && web && web.domains && r.status === 400 && !isBilling(data)) { web = true; ({ r, data } = await callClaude(env, msgs, true, ctr, cheap)); } // official-sites-only search refused: normal search
+    if (!r.ok && web && r.status === 400 && !isBilling(data)) { web = false; ({ r, data } = await callClaude(env, msgs, false, ctr, cheap)); }
     if (!r.ok) {
       const msg = (data && data.error && data.error.message) || ('Claude API error ' + r.status);
       const code = isBilling(data) ? 'billing' : r.status === 429 ? 'rate_limited' : r.status === 401 ? 'bad_api_key' : 'upstream';
@@ -530,6 +565,7 @@ function buildMaster(rep, ctx) {
     const did = (rep.steps || []).map(([n, r]) => stepName[n] ? stepName[n] + (typeof r === 'number' ? ` (${r})` : '') : null).filter(Boolean);
     L.push(`- ${rep.catchup ? '11:47 pm (catch-up for the missed 4:04 pm run)' : '4:04 pm after the close'}: done${rep.minutes ? ` in ${rep.minutes} min` : ''}. ${rep.prices && rep.prices.length ? 'Price history: ' + rep.prices.join('; ') + '. ' : ''}${did.length ? 'Also: ' + [...new Set(did)].join(', ') + '. ' : ''}${s.studied && s.studied.length ? 'Studied: ' + s.studied.join('; ') + '.' : ''}`);
     if (rep.calls) L.push(`- Claude API today: ${(rep.calls.run || 0) + (dg.pre && dg.pre.calls ? dg.pre.calls.run || 0 : 0)} calls, ${rep.calls.searches || 0} web searches in this run; ${rep.calls.month} calls this month (limit ${rep.calls.cap}).`);
+    if (rep.money) L.push(`- Claude money (estimate): ${usd(rep.money.today)} today of the ${usd(rep.money.limit)} daily limit, ${usd(rep.money.month)} this month.${rep.money.today >= rep.money.limit ? ' The limit was reached, so some work waits for tomorrow.' : ''} The exact bill is in the Claude Console.`);
     L.push('');
     // 4. news and trades (both runs)
     const preNews = (dg.pre && dg.pre.newsList) || [], preTrades = (dg.pre && dg.pre.opened) || [];
@@ -709,16 +745,19 @@ async function autoRun(env, mode, origin, job = {}) {
     let calls = 0, okCalls = 0, billing = null;
     const tok = { input: 0, output: 0, searches: 0 }, ctr = { n: 0 };
     const stop = (m, code) => { const e = new Error(m); e.code = code; return e; };
+    const limit = await dayLimit(env), spentBefore = await spentToday(env);
+    const overLimit = () => spentBefore + (ctr.usd || 0) >= limit;
     const sample = async (prompt, opts = {}) => {
       // once the credit has run out, the rest of the run does not keep calling (and failing)
       if (billing) throw stop(billing, 'billing');
       if (ctr.n >= AI_FETCH_LIMIT) throw stop(`This run reached its limit of ${AI_FETCH_LIMIT} requests to Claude; the rest waits for the next run.`, 'budget');
+      if (overLimit()) throw stop(limitMsg(limit), 'budget');
       calls++;
       const messages = toMessages(prompt);
       const web = opts.webSearch ? (Array.isArray(opts.domains) && opts.domains.length ? { domains: opts.domains } : true) : false;
-      let out = await askClaude(env, messages, web, ctr);
+      let out = await askClaude(env, messages, web, ctr, !!opts.cheap);
       // Claude busy for a moment: wait and ask once more
-      if (out.error && [429, 500, 502, 503, 529].includes(out.status) && ctr.n < AI_FETCH_LIMIT) { await new Promise(z => setTimeout(z, env.RETRY_MS ?? 20000)); out = await askClaude(env, messages, web, ctr); }
+      if (out.error && [429, 500, 502, 503, 529].includes(out.status) && ctr.n < AI_FETCH_LIMIT) { await new Promise(z => setTimeout(z, env.RETRY_MS ?? 20000)); out = await askClaude(env, messages, web, ctr, !!opts.cheap); }
       if (out.error) { if (out.code === 'billing') billing = out.error; throw stop(out.error, out.code); }
       okCalls++; if (out.usage) { tok.input += out.usage.input; tok.output += out.usage.output; tok.searches += out.usage.searches; }
       return out;
@@ -726,10 +765,14 @@ async function autoRun(env, mode, origin, job = {}) {
     let prices = [];
     if (mode === 'close') { try { prices = await importPrices(db, ctr); } catch (e) { prices = ['price history import failed']; } }
     let official = null; try { official = await officialData(env, ctr); } catch (e) {}
-    const callsLeft = () => (billing ? 0 : Math.max(0, AI_FETCH_LIMIT - ctr.n));
+    const callsLeft = () => (billing || overLimit() ? 0 : Math.max(0, AI_FETCH_LIMIT - ctr.n));
     try { rep = await runApp({ db, sample, mode, flags: { lowBudget: used >= cap, callsLeft, official, minutes: job.minutes || 0 } }); }
-    finally { try { await setCfg(env, 'calls:' + month, used + calls); } catch (e) {} }
-    rep.prices = prices; rep.calls = { run: calls, ok: okCalls, month: used + calls, cap, requests: ctr.n, ...tok }; rep.minutes = +((Date.now() - Date.parse(at)) / 60000).toFixed(1);
+    finally {
+      try { await setCfg(env, 'calls:' + month, used + calls); } catch (e) {}
+      try { await addSpend(env, ctr.usd || 0); } catch (e) {}
+    }
+    rep.prices = prices; rep.calls = { run: calls, ok: okCalls, month: used + calls, cap, requests: ctr.n, cheap: ctr.cheap || 0, ...tok };
+    try { rep.money = { today: await spentToday(env), month: await spentMonth(env), limit, run: ctr.usd || 0 }; } catch (e) {} rep.minutes = +((Date.now() - Date.parse(at)) / 60000).toFixed(1);
     if (job.catchup) rep.catchup = true;
     rep.saved = await db.commit();
     ok = 1;
@@ -854,6 +897,11 @@ async function handleAi(request, env) {
   if (!messages.length) return json({ error: 'Empty prompt.' }, 400);
   if (JSON.stringify(messages).length > MAX_BODY) return json({ error: 'Prompt is too large.' }, 413);
   const wantWeb = !!req.webSearch;
+  if (env.DB) {
+    await setup(env);
+    const limit = await dayLimit(env);
+    if ((await spentToday(env)) >= limit) return json({ error: limitMsg(limit), code: 'budget' }, 429);
+  }
 
   // Keep the connection alive with spaces while Claude works (JSON ignores leading spaces).
   const { readable, writable } = new TransformStream();
@@ -861,11 +909,12 @@ async function handleAi(request, env) {
   const enc = new TextEncoder();
   const beat = setInterval(() => { w.write(enc.encode(' ')).catch(() => {}); }, 8000);
   (async () => {
-    let out;
-    try { out = await askClaude(env, messages, wantWeb); }
+    let out; const ctr = { n: 0 };
+    try { out = await askClaude(env, messages, wantWeb, ctr, !!req.cheap); }
     catch (e) { out = { error: 'Could not reach the Claude API.', code: 'network' }; }
     // calls made from the app count toward the month's total too (shown in the daily email)
     if (env.DB) { try { await setup(env); await env.DB.prepare("INSERT INTO config (k, v) VALUES (?1, '1') ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT)").bind('calls:' + indiaDay().slice(0, 7)).run(); } catch (e) {} }
+    if (env.DB) { try { await addSpend(env, ctr.usd || 0); } catch (e) {} }
     clearInterval(beat);
     await w.write(enc.encode(JSON.stringify(out))).catch(() => {});
     await w.close().catch(() => {});
