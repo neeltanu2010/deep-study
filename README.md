@@ -178,3 +178,6 @@ Added on top of the paper trades; it never changes a trade's direction, its scor
 6. **Market mood**: rising/flat/falling and calm/wild noted on each trade; sizes halved where 15+ live trades lost money.
 7. **Big trade rehearsals**: strong calls played as whole-lot spreads at real prices with a fixed maximum loss (Trade plan, default Rs 25,000).
 Data jobs can be started by the owner by writing `options` or `feeds` to config `job_request`; the next /api/status call starts it (never a trading run).
+
+## Learning links
+Every result feeds the next forecast or bet: study notes and the best-chosen lessons (5 newest, the biggest miss of each other kind of news, 3 from practice stocks) go into the news step; practice mistakes get lessons (one per day); past playbooks go into the next one; the "how sure" number is corrected after 20 scored trades; the red team may halve a bet only after 20 trades on which it was the better judge. The fund tests, scoring and simple-rules comparison are never changed by the app.

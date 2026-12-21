@@ -589,6 +589,7 @@ function buildMaster(rep, ctx) {
     if (!s.newLessons.length) L.push('- No new lesson today.');
     L.push('');
     L.push('HOW IT WILL DO BETTER TOMORROW');
+    if (s.lab && s.lab.links) L.push('- Learning links working: ' + s.lab.links.filter(x => x[1]).length + ' of ' + s.lab.links.length + '. ' + s.lab.links.map(x => `${x[0]}: ${x[2]}`).join('; ') + '.');
     if (s.allLessons.length) L.push('- Lessons it applies to new news:\n' + s.allLessons.map(x => '    * ' + x).join('\n'));
     if (t.top && t.top.length) L.push('- Signals it trusts most: ' + t.top.map(([n, w]) => `${n} (${sgn(w)})`).join(', ') + '.');
     const need = Math.max(0, (v.need || 20) - (a.n || 0));
