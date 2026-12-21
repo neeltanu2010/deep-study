@@ -125,3 +125,15 @@ The Cloudflare site saves everything in a D1 database (`deep-study-data`, bindin
 - One horizon end to end (default 1 week). Estimated (unconfirmed) price reactions are kept as notes, never used. Single-day price spikes of 25%+ are left out, AI prices 20%+ away from the last close are refused, gaps don't count as a day, and imported price files are adjusted for bonus/split.
 - The brain makes a single learning pass while it has fewer than 30 events, and never uses 1-week or 1-month results that were not known yet.
 - A pre-market scheduled run (8:41 am weekdays) finds overnight news so decisions are made before the open.
+
+## Fully automatic on Cloudflare (no Claude plan needed)
+The Worker runs the app's own code by itself (`src/app.gen.js` is generated from `public/index.html` by `node tools/gen-core.js`; a test fails if it is out of date):
+- **8:41 am India, weekdays** — overnight news, so paper decisions are made before the 9:15 open. Email only if a decision was made.
+- **4:04 pm India, weekdays** — closing prices, news, outcomes, lessons from mistakes (post-mortems), scoring, learning diary; Mondays also expectations (with option IV), calendar and macro. Then the daily email: price, news, trades made and scored, scorecard vs simple rules, **what it learned today** and **how it will do better tomorrow**.
+- **11:47 pm India, daily** — full backup (kept forever), and an email if a run did not finish.
+- Uses the `ANTHROPIC_API_KEY` secret. Email goes through Resend: the key is the `RESEND_API_KEY` secret or the `resend_key` row of the D1 `config` table, with `mail_to` and `mail_from` rows.
+- Run history: Setup → Automatic runs (with "Run now"). A run that stops early changes nothing.
+- On the Workers free plan a run may hit the 10 ms CPU limit; the nightly check emails you if that happens. Workers Paid removes the limit.
+
+## App icon
+`public/icon.svg` and PNG sizes; `manifest.webmanifest` and an Apple touch icon, so "Add to Home Screen" on iPhone shows the Deep Study icon.

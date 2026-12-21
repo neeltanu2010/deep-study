@@ -11,8 +11,9 @@
   "d1_databases": [
     { "binding": "DB", "database_name": "deep-study-data", "database_id": "bbee1aca-52d5-49af-be51-d25a7ffdbd69" }
   ],
-  // Daily backup at 18:17 UTC = 23:47 India time.
-  "triggers": { "crons": ["17 18 * * *"] },
+  // Automatic runs (UTC): 03:11 = 8:41 am India before the open (weekdays), 10:34 = 4:04 pm after the close (weekdays),
+  // 18:17 = 11:47 pm nightly backup (every day).
+  "triggers": { "crons": ["11 3 * * MON-FRI", "34 10 * * MON-FRI", "17 18 * * *"] },
   // Keep any variables added in the Cloudflare dashboard when GitHub builds deploy.
   "keep_vars": true
 }

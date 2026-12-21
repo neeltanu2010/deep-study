@@ -117,9 +117,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   const stocks = E.summary().map(x => {
     const st = E.state().stocks[x.id];
     const auto = st.trades.filter(t => t.auto);
-    const opened = auto.filter(t => !origTrades.has(t.id)).map(t => ({ date: t.date, headline: t.headline, sit: t.sit, v: t.v, strat: t.strat && t.strat.k || null }));
-    const scored = auto.filter(t => t.status === 'closed' && (!origTrades.has(t.id) || origTrades.get(t.id).status !== 'closed')).map(t => ({ date: t.date, headline: t.headline, sit: t.sit, v: t.v, move: t.move, pnl: t.pnl, win: t.win, late: !!t.late }));
-    return { id: x.id, name: x.name, openedThisRun: opened, scoredThisRun: scored, live: x.live, vsSimpleRules: x.vs, openDecisions: x.open.length };
+    const notCounted = t => !!t.late || !!t.same || (!t.made && String(t.at || '') >= String(t.date || 'z'));
+    const opened = auto.filter(t => !origTrades.has(t.id)).map(t => ({ date: t.date, headline: t.headline, sit: t.sit, v: t.v, strat: t.strat && t.strat.k || null, late: notCounted(t) }));
+    const scored = auto.filter(t => t.status === 'closed' && (!origTrades.has(t.id) || origTrades.get(t.id).status !== 'closed')).map(t => ({ date: t.date, headline: t.headline, sit: t.sit, v: t.v, move: t.move, raw: t.raw, vsIndex: !!t.vsIndex, pnl: t.pnl, win: t.win, late: notCounted(t) }));
+    return { id: x.id, name: x.name, openedThisRun: opened, scoredThisRun: scored, live: x.live, vsSimpleRules: x.vs, openDecisions: x.open.length, learningToday: x.learnToday, learningBefore: x.learnBefore, mistakesNeedingLesson: x.needLesson };
   });
   const summary = { ranAt: new Date().toISOString(), today: new Date().toLocaleDateString('en-CA'), docsRead: ORIG.size, docsToWrite: files.length, batches: batches.length, deletedByApp: deleted, pageErrors: pageErrors.slice(0, 10), stocks };
   fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify(summary, null, 1));

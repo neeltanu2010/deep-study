@@ -6,8 +6,7 @@ function fakeD1(){const db=new DatabaseSync(':memory:');
   const stmt=(sql,args=[])=>({bind:(...a)=>stmt(sql,a),run:async()=>{db.prepare(sql).run(...args);return{success:true}},all:async()=>({results:db.prepare(sql).all(...args).map(r=>({...r}))}),first:async()=>{const r=db.prepare(sql).get(...args);return r?{...r}:null},_x:()=>db.prepare(sql).run(...args)});
   return{prepare:sql=>stmt(sql),batch:async list=>{db.exec('BEGIN');try{list.forEach(s=>s._x());db.exec('COMMIT')}catch(e){db.exec('ROLLBACK');throw e}return list.map(()=>({success:true}))},raw:db}}
 (async()=>{
-  fs.writeFileSync('/tmp/worker-store.mjs',fs.readFileSync(path.join(__dirname,'..','src','worker.js'),'utf8'));
-  const W=(await import('/tmp/worker-store.mjs')).default;
+  const W=await require('./load-worker.js')();
   const D1=fakeD1();const env={APP_PASSWORD:'pw',DB:D1,ASSETS:{fetch:async()=>new Response('asset')}};
   const call=(p,body,key='pw',method='POST')=>W.fetch(new Request('https://x.example'+p,{method,headers:{'x-app-key':key},body:body?JSON.stringify(body):undefined}),env);
   let r=await W.fetch(new Request('https://x.example/api/status'),env);let d=await r.json();

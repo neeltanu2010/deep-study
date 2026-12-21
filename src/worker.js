@@ -1,9 +1,11 @@
 // Deep Study Worker: serves the app (static assets), a small /api/ai proxy to Claude,
-// and permanent cloud storage in D1 (binding DB): the live data plus one backup per day, never deleted.
-// Secrets (set in Cloudflare, never in code): ANTHROPIC_API_KEY, APP_PASSWORD.
-const MODEL = 'claude-sonnet-5-5';
+// permanent cloud storage in D1 (binding DB): the live data plus one backup per day, never deleted,
+// and the automatic runs (cron): before the open, after the close (with the daily email), and the nightly backup.
+// Secrets (set in Cloudflare, never in code): ANTHROPIC_API_KEY, APP_PASSWORD, optional RESEND_API_KEY.
+import { runApp } from './headless.js';
+const MODELS = ['claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-opus-5-5']; // first one that the API accepts
 const MAX_BODY = 400000;      // characters of prompt we accept
-const MAX_TOKENS = 4096;
+const MAX_TOKENS = 6000;
 
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
 
@@ -24,16 +26,40 @@ function toMessages(prompt) {
   return [];
 }
 
+let MODEL_OK = null;
 async function callClaude(env, messages, web) {
-  const body = { model: MODEL, max_tokens: MAX_TOKENS, messages };
-  if (web) body.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 6 }];
-  const r = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-    body: JSON.stringify(body),
-  });
-  const data = await r.json().catch(() => ({}));
-  return { r, data };
+  let last = null;
+  for (const model of MODEL_OK ? [MODEL_OK] : MODELS) {
+    const body = { model, max_tokens: MAX_TOKENS, messages };
+    if (web) body.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 6 }];
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify(body),
+    });
+    const data = await r.json().catch(() => ({}));
+    last = { r, data };
+    const notFound = r.status === 404 || (data && data.error && data.error.type === 'not_found_error');
+    if (!notFound) { if (r.ok) MODEL_OK = model; return last; }
+  }
+  return last;
+}
+
+// One full answer from Claude: model fallback, web search (dropped if refused), and continuing a paused turn.
+async function askClaude(env, messages, wantWeb) {
+  let msgs = messages, web = wantWeb, blocks = [];
+  for (let turn = 0; turn < 4; turn++) {
+    let { r, data } = await callClaude(env, msgs, web);
+    if (!r.ok && web && r.status === 400) { web = false; ({ r, data } = await callClaude(env, msgs, false)); }
+    if (!r.ok) {
+      const code = r.status === 429 ? 'rate_limited' : r.status === 401 ? 'bad_api_key' : 'upstream';
+      return { error: (data && data.error && data.error.message) || ('Claude API error ' + r.status), code };
+    }
+    blocks = blocks.concat(Array.isArray(data.content) ? data.content : []);
+    if (data.stop_reason !== 'pause_turn') break;
+    msgs = msgs.concat([{ role: 'assistant', content: data.content }]);
+  }
+  return pack({ content: blocks }, web);
 }
 
 function pack(data, web) {
@@ -64,6 +90,8 @@ function setup(env) {
     env.DB.prepare('CREATE INDEX IF NOT EXISTS docs_parent ON docs(parent)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS trash (path TEXT NOT NULL, data TEXT NOT NULL, deleted TEXT NOT NULL)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS snaps (day TEXT NOT NULL, part INTEGER NOT NULL, parts INTEGER NOT NULL, size INTEGER NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (day, part))'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, mode TEXT NOT NULL, ok INTEGER NOT NULL, email TEXT, report TEXT)'),
   ]).catch(e => { READY.delete(env.DB); throw e; }); READY.set(env.DB, ready); }
   return ready;
 }
@@ -159,6 +187,177 @@ async function handleBackups(request, env, url) {
   return json({ error: 'Not found.' }, 404);
 }
 
+/* ---------- automatic runs ---------- */
+async function cfg(env, k) { const r = await env.DB.prepare('SELECT v FROM config WHERE k = ?').bind(k).first(); return r ? r.v : null; }
+async function setCfg(env, k, v) { await env.DB.prepare('INSERT INTO config (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2').bind(k, String(v)).run(); }
+
+// The page's database shape, served from memory: one read at the start, all writes in a few batches at the end.
+async function d1Db(env) {
+  const rows = (await env.DB.prepare('SELECT path, data FROM docs').all()).results || [];
+  const mem = new Map(rows.map(r => [r.path, JSON.parse(r.data)]));
+  const ops = new Map();
+  const parentOf = p => p.slice(0, p.lastIndexOf('/'));
+  const col = parent => ({ get: async () => ({ docs: [...mem].filter(([p]) => parentOf(p) === parent).map(([p, d]) => ({ id: p.split('/').pop(), data: () => d })), metadata: { fromCache: false } }) });
+  const fail = (m, code) => { const e = new Error(m); e.code = code; return e; };
+  const doc = path => ({
+    set: async v => {
+      if (!validPath(path, false)) throw fail('Bad document path.', 'invalid_argument');
+      const txt = JSON.stringify(v);
+      if (txt.length > MAX_DOC) throw fail('This item is too large for cloud storage.', 'invalid_argument');
+      mem.set(path, JSON.parse(txt)); ops.set(path, txt);
+    },
+    delete: async () => { mem.delete(path); ops.set(path, null); },
+    collection: c => col(path + '/' + c),
+  });
+  return {
+    collection: col, doc, cloudflare: true, headless: true, pw: () => '',
+    commit: async () => {
+      const now = new Date().toISOString(), st = [];
+      for (const [p, txt] of ops) {
+        if (txt == null) {
+          st.push(env.DB.prepare('INSERT INTO trash (path, data, deleted) SELECT path, data, ?2 FROM docs WHERE path = ?1').bind(p, now));
+          st.push(env.DB.prepare('DELETE FROM docs WHERE path = ?').bind(p));
+        } else st.push(env.DB.prepare('INSERT INTO docs (path, parent, data, at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(path) DO UPDATE SET data = ?3, at = ?4').bind(p, parentOf(p), txt, now));
+      }
+      for (let i = 0; i < st.length; i += 50) await env.DB.batch(st.slice(i, i + 50));
+      const n = ops.size; ops.clear(); return n;
+    },
+  };
+}
+
+const sgn = v => (v == null || !isFinite(v) ? '?' : (v > 0 ? '+' : '') + (+v).toFixed(2) + '%');
+const fmtDay = d => { if (!d) return ''; const [y, m, dd] = String(d).slice(0, 10).split('-'); return (+dd) + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][+m - 1] + ' ' + y; };
+const sitWord = s => (s === 'up' ? 'LONG (expects a rise)' : s === 'down' ? 'SHORT (expects a fall)' : 'STAND ASIDE (move too small to trade)');
+
+// The daily email, in easy English, built only from numbers the app computed.
+function buildReport(rep, snapDays, appUrl) {
+  const L = [];
+  const day = fmtDay(rep.day);
+  for (const s of rep.stocks) {
+    if (rep.mode === 'close') {
+      L.push('PRICE TODAY');
+      if (s.close && s.close.date === rep.day) {
+        const p = s.close.prev; const ch = p && p.close ? (s.close.close / p.close - 1) * 100 : null; const ich = p && p.idx && s.close.idx ? (s.close.idx / p.idx - 1) * 100 : null;
+        L.push(`- ${s.name} closed at Rs ${s.close.close}${ch != null ? ` (${sgn(ch)})` : ''}${ich != null ? `; Nifty 50 ${sgn(ich)}` : ''}.`);
+      } else L.push(`- No confirmed closing price for today yet${s.close ? ` (last stored: Rs ${s.close.close} on ${fmtDay(s.close.date)})` : ''}.`);
+      L.push('');
+    }
+    L.push('NEWS FOUND' + (rep.mode === 'pre' ? ' BEFORE THE OPEN' : ' TODAY'));
+    if (!s.newNews.length) L.push('- Nothing new that matters for the share price.');
+    s.newNews.forEach(n => { const e = n.expected || {}; L.push(`- ${n.headline}\n  Market reacts on: ${fmtDay(n.date)}. AI expects ${e.dir || '?'} ${e.low != null ? sgn(e.low) + ' to ' + sgn(e.high) : ''} over ${e.horizon || '1 week'} (${e.conf || '?'} confidence).${n.threat ? '\n  WARNING (your kill criteria): ' + n.threat : ''}${n.hs ? '\n  Found after the market could react, so it is not used to judge the AI.' : ''}`); });
+    L.push('');
+    L.push('PAPER TRADES MADE');
+    if (!s.opened.length) L.push('- None.');
+    s.opened.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)}, expected ${sgn(t.v)}${t.strat ? ', option idea: ' + t.strat : ''}.${t.counted ? '' : ' (Not counted in the score: made after the market could react, or a second trade for the same day.)'}`));
+    L.push('');
+    if (rep.mode === 'close') {
+      L.push('TRADES SCORED TODAY');
+      if (!s.scored.length) L.push('- None finished today.');
+      s.scored.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)} -> stock moved ${sgn(t.move)}${t.vsIndex ? ' versus Nifty' : ''}; result after costs ${sgn(t.pnl)} = ${t.win ? 'WIN' : 'LOSS'}${t.counted ? '' : ' (not counted)'}.`));
+      L.push('');
+      const v = s.vs || {}, a = v.app || {};
+      L.push('SCORECARD (fair trades only)');
+      L.push(`- Scored trades: ${a.n || 0}. Win rate: ${a.rate == null ? '-' : a.rate + '%'}. Average per trade: ${a.avg == null ? '-' : sgn(a.avg)}.`);
+      if (v.long && v.long.n) L.push(`- Simple rules on the same days: always buy ${v.long.rate}% wins (${sgn(v.long.avg)}), always sell ${v.short.rate}% wins (${sgn(v.short.avg)}).`);
+      if (v.verdict) L.push('- ' + v.verdict.text);
+      L.push('');
+      const t = s.learnToday || {}, b = s.learnBefore || {};
+      L.push('WHAT IT LEARNED TODAY');
+      const dE = (t.events || 0) - (b.events || 0);
+      L.push(`- Its memory now holds ${t.events || 0} events with known price reactions${s.learnBefore ? ` (${dE >= 0 ? '+' : ''}${dE} since ${fmtDay(b.date)})` : ''}.`);
+      if (t.err5 != null) L.push(`- Average miss of its 1-week forecasts: ${t.err5}%${b.err5 != null ? (t.err5 < b.err5 ? ` (better than ${b.err5}%)` : t.err5 > b.err5 ? ` (worse than ${b.err5}%; new events surprised it)` : ' (same as before)') : ''}.`);
+      if (t.aiN >= 3) L.push(`- The AI's past forecasts were ${t.aiScale < 0.95 ? 'too big' : t.aiScale > 1.05 ? 'too small' : 'about right'}: it now multiplies them by ${t.aiScale}. AI got the direction right ${t.aiHit}% of the time (${t.aiN} fair forecasts).`);
+      else L.push(`- It needs at least 3 fair AI forecasts with known results before it can correct the AI's size (has ${t.aiN || 0}).`);
+      s.newLessons.forEach(x => L.push(`- New lesson from a miss ("${x.headline}"): ${x.lesson}`));
+      if (!s.newLessons.length) L.push('- No new lesson today (no new mistakes to study).');
+      L.push('');
+      L.push('HOW IT WILL DO BETTER TOMORROW');
+      if (s.allLessons.length) L.push('- It will apply these lessons when it judges new news:\n' + s.allLessons.map(x => '    * ' + x).join('\n'));
+      if (t.top && t.top.length) L.push('- Signals it trusts most for the 1-week move: ' + t.top.map(([n, w]) => `${n} (${sgn(w)})`).join(', ') + '.');
+      if (t.aiN >= 3) L.push(`- New AI forecasts will be scaled by ${t.aiScale} so their size matches real moves.`);
+      const need = Math.max(0, (v.need || 20) - (a.n || 0));
+      L.push(need ? `- It needs ${need} more fair scored trades before anyone can say whether it beats simple rules.` : '- It has enough trades to compare with simple rules; the verdict above is updated every day.');
+      L.push(`- Tomorrow 8:41 am it looks for overnight news so it can decide before the market opens.`);
+      if (s.next && s.next.length) L.push('- Coming up: ' + s.next.map(e => `${fmtDay(e.date)} ${e.name}`).join('; ') + '.');
+      L.push('');
+    }
+  }
+  if (rep.errors && rep.errors.length) { L.push('PROBLEMS IN THIS RUN'); rep.errors.forEach(e => L.push('- ' + e)); L.push(''); }
+  L.push('BACKUP');
+  L.push(`- All data is saved in Cloudflare cloud storage. ${snapDays} daily backup${snapDays === 1 ? '' : 's'} kept so far (never deleted); tonight's is taken at 11:47 pm.`);
+  L.push('');
+  L.push('Paper trades only, not investment advice.');
+  if (appUrl) L.push('Open Deep Study: ' + appUrl);
+  const subject = rep.mode === 'pre' ? `Deep Study: pre-market decisions - ${day}` : `Deep Study: BSE Ltd daily update - ${day}`;
+  return { subject, text: L.join('\n') };
+}
+
+async function sendEmail(env, subject, text) {
+  const key = env.RESEND_API_KEY || await cfg(env, 'resend_key');
+  const to = env.MAIL_TO || await cfg(env, 'mail_to');
+  const from = env.MAIL_FROM || await cfg(env, 'mail_from');
+  if (!key || !to || !from) return { sent: false, why: 'email is not set up yet' };
+  try {
+    const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key }, body: JSON.stringify({ from, to: [to], subject, text }) });
+    const d = await r.json().catch(() => ({}));
+    return r.ok ? { sent: true, id: d.id || '' } : { sent: false, why: (d && d.message) || ('email error ' + r.status) };
+  } catch (e) { return { sent: false, why: 'could not reach the email service' }; }
+}
+
+// One automatic run: load all data, let the app do the work, save, then email.
+async function autoRun(env, mode, origin) {
+  await setup(env);
+  const lock = await cfg(env, 'lock');
+  if (lock && Date.now() - Date.parse(lock) < 14 * 60e3) return { skipped: 'another run is still going' };
+  await setCfg(env, 'lock', new Date().toISOString());
+  const at = new Date().toISOString(); let rep = null, ok = 0, email = null;
+  try {
+    if (!env.ANTHROPIC_API_KEY) throw new Error('The ANTHROPIC_API_KEY secret is missing in Cloudflare.');
+    const db = await d1Db(env);
+    const sample = async (prompt, opts = {}) => {
+      const messages = toMessages(prompt);
+      const out = await askClaude(env, messages, !!opts.webSearch);
+      if (out.error) { const e = new Error(out.error); e.code = out.code; throw e; }
+      return out;
+    };
+    rep = await runApp({ db, sample, mode });
+    rep.saved = await db.commit();
+    ok = 1;
+    const opened = rep.stocks.reduce((n, s) => n + s.opened.length, 0);
+    if (mode === 'close' || opened) {
+      const days = (await env.DB.prepare('SELECT COUNT(DISTINCT day) AS n FROM snaps').first() || {}).n || 0;
+      const appUrl = (await cfg(env, 'app_url')) || origin || '';
+      const m = buildReport(rep, days, appUrl);
+      email = await sendEmail(env, m.subject, m.text);
+      rep.email = { subject: m.subject, text: m.text };
+    }
+  } catch (e) {
+    rep = Object.assign(rep || {}, { mode, error: String((e && e.message) || e) });
+    email = await sendEmail(env, 'Deep Study: automatic run had a problem', `The ${mode === 'pre' ? 'pre-market' : 'after-close'} run on ${fmtDay(at)} stopped: ${rep.error}\nNo data was lost: nothing is changed when a run stops early. The next run will try again.`);
+  } finally {
+    await env.DB.prepare('INSERT INTO runs (at, mode, ok, email, report) VALUES (?, ?, ?, ?, ?)').bind(at, mode, ok, JSON.stringify(email), JSON.stringify(rep).slice(0, 900000)).run();
+    await env.DB.prepare('DELETE FROM config WHERE k = ?').bind('lock').run();
+  }
+  return { ok: !!ok, email, report: rep };
+}
+
+// 11:47 pm: save the day's backup, then check that today's automatic runs finished; if not, say so by email.
+async function nightly(env) {
+  try { await snapshot(env); } catch (e) {}
+  try {
+    await setup(env);
+    const day = indiaDay(), wd = new Date(day + 'T12:00:00Z').getUTCDay();
+    if (wd === 0 || wd === 6) return;
+    const from = new Date(Date.parse(day + 'T00:00:00+05:30')).toISOString();
+    const r = await env.DB.prepare('SELECT mode, ok FROM runs WHERE at >= ?').bind(from).all();
+    const done = new Set((r.results || []).filter(x => x.ok).map(x => x.mode));
+    const missing = ['pre', 'close'].filter(m => !done.has(m));
+    if (!missing.length || (await cfg(env, 'warned')) === day) return;
+    await setCfg(env, 'warned', day);
+    await sendEmail(env, 'Deep Study: a run did not finish today', `Today's ${missing.map(m => m === 'pre' ? '8:41 am pre-market' : '4:04 pm after-close').join(' and ')} run did not finish.\nYour data is safe: a run that stops early changes nothing, and tonight's backup was saved.\nMost likely cause: the Cloudflare free plan allows only 10 ms of computer time per run, and the app's learning maths sometimes needs a little more. The fix is the Workers Paid plan (5 US dollars a month) in Cloudflare: Workers & Pages, Plans. You can also press "Run after-close now" in the app's Setup tab.`);
+  } catch (e) {}
+}
+
 async function handleAi(request, env) {
   if (!env.ANTHROPIC_API_KEY) return json({ error: 'The ANTHROPIC_API_KEY secret is not set in Cloudflare.', code: 'no_key' }, 503);
   if (!env.APP_PASSWORD) return json({ error: 'The APP_PASSWORD secret is not set in Cloudflare. Set it so only you can use your key.', code: 'no_password' }, 503);
@@ -177,15 +376,8 @@ async function handleAi(request, env) {
   const beat = setInterval(() => { w.write(enc.encode(' ')).catch(() => {}); }, 8000);
   (async () => {
     let out;
-    try {
-      let { r, data } = await callClaude(env, messages, wantWeb);
-      let web = wantWeb;
-      if (!r.ok && wantWeb && r.status === 400) { ({ r, data } = await callClaude(env, messages, false)); web = false; }
-      if (!r.ok) {
-        const code = r.status === 429 ? 'rate_limited' : r.status === 401 ? 'bad_api_key' : 'upstream';
-        out = { error: (data && data.error && data.error.message) || ('Claude API error ' + r.status), code };
-      } else out = pack(data, web);
-    } catch (e) { out = { error: 'Could not reach the Claude API.', code: 'network' }; }
+    try { out = await askClaude(env, messages, wantWeb); }
+    catch (e) { out = { error: 'Could not reach the Claude API.', code: 'network' }; }
     clearInterval(beat);
     await w.write(enc.encode(JSON.stringify(out))).catch(() => {});
     await w.close().catch(() => {});
@@ -196,7 +388,7 @@ async function handleAi(request, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/api/status') return json({ ok: true, ai: !!env.ANTHROPIC_API_KEY && !!env.APP_PASSWORD, web: true, key: !!env.ANTHROPIC_API_KEY, password: !!env.APP_PASSWORD, store: !!env.DB });
+    if (url.pathname === '/api/status') return json({ ok: true, ai: !!env.ANTHROPIC_API_KEY && !!env.APP_PASSWORD, web: true, key: !!env.ANTHROPIC_API_KEY, password: !!env.APP_PASSWORD, store: !!env.DB, auto: !!env.ANTHROPIC_API_KEY && !!env.DB });
     if (url.pathname === '/api/ai' && request.method === 'POST') return handleAi(request, env);
     if (url.pathname === '/api/db' || url.pathname.startsWith('/api/backups')) {
       if (!env.DB) return json({ error: 'Cloud storage (D1 binding DB) is not set up.', code: 'no_store' }, 503);
@@ -208,11 +400,28 @@ export default {
       } catch (e) { return json({ error: 'Storage error: ' + String(e && e.message || e).slice(0, 200), code: 'storage' }, 500); }
       return json({ error: 'Not found.' }, 404);
     }
+    if (url.pathname === '/api/run' || url.pathname === '/api/runs') {
+      if (!env.DB) return json({ error: 'Cloud storage (D1 binding DB) is not set up.', code: 'no_store' }, 503);
+      if (!authed(request, env)) return json({ error: 'Wrong or missing app password.', code: 'bad_password' }, 401);
+      await setup(env);
+      if (url.pathname === '/api/runs') {
+        const r = await env.DB.prepare('SELECT id, at, mode, ok, email, report FROM runs ORDER BY id DESC LIMIT 15').all();
+        return json({ runs: (r.results || []).map(x => { let rp = null, em = null; try { rp = JSON.parse(x.report); } catch (e) {} try { em = JSON.parse(x.email); } catch (e) {} return { id: x.id, at: x.at, mode: x.mode, ok: !!x.ok, email: em, error: rp && rp.error || null, errors: rp && rp.errors || [], text: rp && rp.email && rp.email.text || '' }; }) });
+      }
+      if (request.method !== 'POST') return json({ error: 'Use POST.' }, 405);
+      const mode = url.searchParams.get('mode') === 'pre' ? 'pre' : 'close';
+      return json(await autoRun(env, mode, url.origin));
+    }
     if (url.pathname.startsWith('/api/')) return json({ error: 'Not found.' }, 404);
     return env.ASSETS.fetch(request);
   },
   // Daily backup at 23:47 India time (cron in wrangler.jsonc), whether or not anyone opens the app.
+  // 03:11 UTC = 8:41 am India (before the open), 10:34 UTC = 4:04 pm (after the close), 18:17 UTC = 11:47 pm (backup).
   async scheduled(event, env, ctx) {
-    if (env.DB) ctx.waitUntil(snapshot(env).catch(() => {}));
+    if (!env.DB) return;
+    const h = new Date(event.scheduledTime || Date.now()).getUTCHours();
+    if (h === 3) ctx.waitUntil(autoRun(env, 'pre'));
+    else if (h === 10) ctx.waitUntil(autoRun(env, 'close'));
+    else ctx.waitUntil(nightly(env));
   },
 };

@@ -2,8 +2,7 @@
 const fs=require('fs'),path=require('path');const {JSDOM,VirtualConsole}=require('jsdom');
 let errors=[];const ok=(c,m)=>{if(!c){errors.push(m);console.log('FAIL',m)}else console.log('ok  ',m)};
 (async()=>{
-  fs.writeFileSync('/tmp/worker.mjs',fs.readFileSync(path.join(__dirname,'..','src','worker.js'),'utf8'));
-  const W=(await import('/tmp/worker.mjs')).default;
+  const W=await require('./load-worker.js')();
   let calls=[];
   const realFetch=global.fetch;
   global.fetch=async(u,o)=>{calls.push({u,b:JSON.parse(o.body),h:o.headers});
@@ -17,7 +16,7 @@ let errors=[];const ok=(c,m)=>{if(!c){errors.push(m);console.log('FAIL',m)}else 
   r=await W.fetch(post({prompt:'hi'},'bad'),env);ok(r.status===401,'wrong password rejected');ok(calls.length===0,'no Claude call without password');
   r=await W.fetch(post({prompt:'hi'},'pw'),{...env,APP_PASSWORD:''});ok(r.status===503,'no password set -> refused');
   r=await W.fetch(post({prompt:'hi',webSearch:true},'pw'),env);let d=JSON.parse(await r.text());
-  ok(d.text==='{"hello":1}'&&d.sources.length===2&&calls[0].b.tools&&calls[0].b.model==='claude-sonnet-5-5','good call returns text + sources, uses web search tool');
+  ok(d.text==='{"hello":1}'&&d.sources.length===2&&calls[0].b.tools&&calls[0].b.model==='claude-sonnet-5-6','good call returns text + sources, uses web search tool');
   ok(calls[0].h['x-api-key']==='k','key sent upstream only');
   r=await W.fetch(post({prompt:[{role:'assistant',content:'a'},{role:'user',content:'b'},{role:'user',content:'c'}]},'pw'),env);await r.text();
   const ms=calls[1].b.messages;ok(ms[0].role==='user'&&ms.length===3,'chat messages are made valid');

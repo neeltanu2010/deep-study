@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Deep Study</title>
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0d1530">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Deep Study">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="claude:search" content="A research workstation for studying one stock, BSE Ltd (the company that runs the Bombay Stock Exchange), in great depth. It fetches the latest news with expected and actual price impact, keeps a memory of past events and price reactions, learns from its prediction mistakes, backtests and paper-trades its own decisions and option strategies, and tracks expectations, macro and business factors. White pages with a large price chart marked with event pins, like a scientific plate; similar to an equity research notebook, trading journal or analyst terminal.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600;7..72,700&display=swap">
 <style>
@@ -154,11 +162,12 @@ footer{border-top:1px solid var(--line);padding:18px 0 60px;color:var(--mute);fo
 <script>
 {
 /* ---------- small helpers ---------- */
+const HL=!!(self.claude&&self.claude.headless); // true when the Cloudflare Worker runs the app on a schedule, with no screen
 const $=s=>document.querySelector(s);
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const D2=n=>String(n).padStart(2,'0');
 const ymd=d=>d.getFullYear()+'-'+D2(d.getMonth()+1)+'-'+D2(d.getDate());
-const today=()=>ymd(new Date());
+const today=()=>new Date(Date.now()+5.5*3600e3).toISOString().slice(0,10); // India date, on any device or server
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 const num=v=>{if(v===null||v===undefined||v===''||typeof v==='boolean')return null;const n=typeof v==='number'?v:parseFloat(String(v).replace(/[,%₹$\s]/g,''));return isFinite(n)?n:null};
 const pct=(v,d=1)=>v==null||!isFinite(v)?'—':(v>0?'+':'')+(+v).toFixed(d)+'%';
@@ -175,7 +184,7 @@ const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const cls=v=>v==null?'':v>0.05?'up':v<-0.05?'dn':'';
 const ago=iso=>{if(!iso)return 'never';const d=daysBetween(String(iso).slice(0,10),today());return d<=0?'today':d===1?'yesterday':d+' days ago'};
 const short=v=>{const a=Math.abs(v);return a>=1e5?(v/1e3).toFixed(0)+'k':a>=1e3?v.toFixed(0):a>=10?v.toFixed(1):v.toFixed(2)};
-function toast(t){const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display='none',3800)}
+function toast(t){if(HL){(P.log=P.log||[]).push(String(t));return}const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display='none',3800)}
 function md(t){let h=esc(t).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>');const out=[];let inL=false;h.split('\n').forEach(l=>{const m=l.match(/^\s*[-*•]\s+(.*)/);if(m){if(!inL){out.push('<ul>');inL=true}out.push('<li>'+m[1]+'</li>')}else{if(inL){out.push('</ul>');inL=false}const hh=l.match(/^#{1,4}\s+(.*)/);out.push(hh?'<p><b>'+hh[1]+'</b></p>':l.trim()?'<p>'+l+'</p>':'')}});if(inL)out.push('</ul>');return out.join('')}
 
 /* ---------- constants ---------- */
@@ -243,7 +252,7 @@ function defaults(m){
   m.opt=Object.assign({spot:'',lot:'',step:'',days:'30',iv:'',r:'6.5',crush:'30',ivLevel:'normal',view:'up',timing:'before',myMove:'',callP:'',putP:'',expiry:'',scenario:'',legs:[],strat:'',ivAt:''},m.opt||{});if(!Array.isArray(m.opt.legs))m.opt.legs=[];
   m.auto=Object.assign({on:true,thr:'1.5',hz:'1w',iv:'35',crush:'30',cost:'0.1'},m.auto||{});if(m.symbol==null)m.symbol='';if(m.band==null)m.band='';m.exchange='NSE';MACRO.forEach(([key,name])=>{if(!m.macro.factors.some(f=>f.key===key))m.macro.factors.push({key,name,reading:'',trend:'',effect:0,why:''})});
   ['mastery'].forEach(k=>{if(!m[k]||typeof m[k]!=='object')m[k]={}});
-  ['calendar','quiz','days','kpis'].forEach(k=>{if(!Array.isArray(m[k]))m[k]=[]});
+  ['calendar','quiz','days','kpis','learnLog'].forEach(k=>{if(!Array.isArray(m[k]))m[k]=[]});
   return m}
 function normNews(n){if(!n||typeof n!=='object')return n;n.headline=String(n.headline||'(no headline)').slice(0,240);n.category=validCat(n.category);n.surprise=validSurp(n.surprise);n.date=parseDate(n.date)||parseDate(n.fetched)||today();n.fetched=parseDate(n.fetched)||n.date;
   if(!['new','tracking','saved','dismissed'].includes(n.status))n.status='new';const e=n.expected&&typeof n.expected==='object'?n.expected:{};let lo=num(e.low),hi=num(e.high);if(lo!=null&&hi!=null&&lo>hi){const t=lo;lo=hi;hi=t}
@@ -267,7 +276,7 @@ async function flush(){if(!P.db||P.flushing)return;P.flushing=true;let fail=fals
   try{for(const path of [...P.dirty]){const v=valueAt(path);try{if(v)await P.db.doc(path).set(JSON.parse(JSON.stringify(v)));else await P.db.doc(path).delete();P.dirty.delete(path)}catch(e){const c=e&&e.code;if(c==='invalid_argument'||c==='quota_exceeded'||c==='transform_error'){P.dirty.delete(path);toast(c==='quota_exceeded'?'Cloud storage is full. Delete old news or trades in Setup.':'One item was too large to save to the cloud; it stays on this device.')}else{fail=true;break}}}}
   finally{P.flushing=false;saveLocal();setSync()}
   if(P.dirty.size&&P.db){clearTimeout(P.timer);P.timer=setTimeout(flush,fail?8000:500)}}
-function setSync(t){const e=$('#sync');if(!e)return;e.textContent=t||(P.db?(P.dirty.size?'Saving…':(P.db.cloudflare?'Saved to Cloudflare':'Saved to cloud')):(P.dbState==='wait'?'Saved on this device':'Saved on this device only'))}
+function setSync(t){if(HL)return;const e=$('#sync');if(!e)return;e.textContent=t||(P.db?(P.dirty.size?'Saving…':(P.db.cloudflare?'Saved to Cloudflare':'Saved to cloud')):(P.dbState==='wait'?'Saved on this device':'Saved on this device only'))}
 async function loadCloud(){const db=P.db;const snap=await db.collection('stocks').get();const out={};
   for(const d of snap.docs){const id=d.id;const s=normStock({main:{...(d.data()||{}),id}});const ref=db.doc('stocks/'+id);
     const got=await Promise.all([...COLLS,'series'].map(c=>ref.collection(c).get().catch(()=>null)));
@@ -292,7 +301,7 @@ function getPath(o,path){return path.split('.').reduce((x,k)=>x==null?undefined:
 
 /* ---------- AI (Claude through the sample capability) ---------- */
 let busyN=0;
-async function withBusy(label,fn){busyN++;const b=$('#busy');b.hidden=false;b.textContent=label+'…';try{return await fn(t=>{b.textContent=label+(t?' · '+t:'…')})}finally{busyN--;if(busyN<=0){busyN=0;b.hidden=true}}}
+async function withBusy(label,fn){if(HL)return await fn(()=>{});busyN++;const b=$('#busy');b.hidden=false;b.textContent=label+'…';try{return await fn(t=>{b.textContent=label+(t?' · '+t:'…')})}finally{busyN--;if(busyN<=0){busyN=0;b.hidden=true}}}
 function parseJSON(t){if(!t)return null;let s=String(t);const m=s.match(/```(?:json)?\s*([\s\S]*?)```/);if(m)s=m[1];const a=s.indexOf('{'),b=s.lastIndexOf('}');if(a<0||b<a)return null;try{return JSON.parse(s.slice(a,b+1))}catch(e){try{return JSON.parse(s.slice(a,b+1).replace(/,\s*([}\]])/g,'$1'))}catch(_){return null}}}
 async function ai(prompt,{web=false,tier='default',status}={}){
   if(!P.ai)throw new Error(P.aiState==='wait'?'Still connecting to Claude. Try again in a few seconds.':'AI is not available here. Open this app on claude.ai while signed in.');
@@ -627,7 +636,7 @@ function renderBrain(){const v=$('#v-brain'),s=cur();if(!s){v.innerHTML='';retur
   v.innerHTML=`<h2>How the app learns</h2>
   <div class="steps"><div><b>1. Cues</b>Each event is broken into cues: type, surprise, crowd mood, macro regime, run-up before it, and what the AI said.</div><div><b>2. Predict</b>Three voices predict the move: the AI (calibrated), the brain (learned cue weights) and plain history. Better track record = bigger say.</div><div><b>3. Decide</b>If the blended move beats your conviction bar it takes a paper trade and picks an option strategy; if not, it stands aside.</div><div><b>4. Score</b>When the real move is known, every decision and every strategy is scored, wins and mistakes alike.</div><div><b>5. Learn</b>Prediction error updates each cue (Rescorla–Wagner rule), AI calibration and strategy win rates. Big misses ask you for a lesson.</div></div>
   <div class="kv"><div><span>Events learned from</span><b>${b.n}</b></div><div><span>Brain error (recent half)</span><b>${b.mae!=null?'±'+b.mae.toFixed(1)+'%':'—'}</b></div><div><span>Better than guessing “no move”</span><b class="${cls(beat)}">${beat!=null?beat+'%':'—'}</b></div><div><span>AI direction hit rate</span><b>${cal.rate!=null?cal.rate+'%':'—'}</b></div><div><span>AI size calibration</span><b>${cal.n>=3?'×'+cal.k.toFixed(2):'—'}</b></div><div><span>Live paper win rate</span><b>${ls.rate!=null?ls.rate+'%':'—'}</b></div><div><span>Live paper P&L (sum of % moves)</span><b class="${cls(ls.pnl)}">${ls.closed?pct(ls.pnl):'—'}</b></div></div>
-  ${baselineHTML(s)}
+  ${baselineHTML(s)}${learnHTML(s)}
   <h2>Win rate over time</h2><p class="mute sm">Each point is a scored paper decision, in date order. A rising line means the app is getting better.</p>
   <div class="seg">${[['live','Live decisions'],['bt','Backtest']].map(([k,l])=>`<button data-act="decF" data-v="${k}" class="${UI.decF===k?'on':''}">${l}</button>`).join('')}</div>
   <svg class="ch" id="winCh" height="220"></svg><div class="key"><span><i></i>Cumulative win rate</span><span><i class="b"></i>Last 10 decisions</span><span><i class="r"></i>Cumulative P&L (right scale)</span></div><p class="sm mute" id="winNote"></p>
@@ -812,8 +821,12 @@ async function cfBackups(){const box=$('#cfBk');if(!box||!P.db||!P.db.cloudflare
     box.innerHTML=days.length?`<p><b>${days.length}</b> daily cloud backup${days.length>1?'s':''}, from ${esc(fmtD(days[days.length-1].day))} to ${esc(fmtD(days[0].day))}.</p><div class="btns"><select id="cfDay">${days.map(x=>`<option value="${esc(x.day)}">${esc(fmtD(x.day))} (${Math.max(1,Math.round(x.size/1024))} KB)</option>`).join('')}</select><button class="btn ghost" data-act="cfrestore">Restore this day</button><button class="btn ghost" data-act="cfdownload">Download this day</button></div><div class="btns"><button class="btn ghost" data-act="cfnow">Back up now</button></div>`
       :`<p>No cloud backups yet. The first one is saved tonight at about 11:47 PM.</p><div class="btns"><button class="btn ghost" data-act="cfnow">Back up now</button></div>`}
   catch(e){box.textContent='Could not load cloud backups: '+e.message}}
+async function cfRuns(){const box=$('#cfRuns');if(!box||!P.db||!P.db.cloudflare)return;
+  try{const r=await fetch('/api/runs',{headers:{'x-app-key':P.db.pw()}});const d=await r.json();if(d.error)throw new Error(d.error);const runs=d.runs||[];
+    box.innerHTML=(runs.length?`<table class="tw"><tr><th>When</th><th>Run</th><th>Result</th><th>Email</th></tr>${runs.slice(0,8).map(x=>`<tr><td>${esc(new Date(x.at).toLocaleString('en-IN',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}))}</td><td>${x.mode==='pre'?'Before open':'After close'}</td><td>${x.ok?(x.errors&&x.errors.length?'Done, '+x.errors.length+' step'+(x.errors.length>1?'s':'')+' failed':'Done'):'Stopped: '+esc(x.error||'')}</td><td>${x.email&&x.email.sent?'Sent':x.email?esc(x.email.why||'Not sent'):'—'}</td></tr>`).join('')}</table>${runs[0]&&runs[0].text?`<details><summary>Latest report</summary><pre style="white-space:pre-wrap;font-size:12px">${esc(runs[0].text)}</pre></details>`:''}`:'<p>No automatic run yet. The first one is at the next 8:41 am or 4:04 pm on a weekday.</p>')+`<div class="btns"><button class="btn ghost" data-act="cfrun" data-m="close">Run after-close now</button><button class="btn ghost" data-act="cfrun" data-m="pre">Run pre-market now</button></div>`}
+  catch(e){box.textContent='Could not load the run history: '+e.message}}
 async function cfGet(day){const r=await fetch('/api/backups/'+day,{headers:{'x-app-key':P.db.pw()}});const t=await r.text();let o=null;try{o=JSON.parse(t)}catch(e){}if(!r.ok||!o||o.error)throw new Error((o&&o.error)||'Could not read that backup.');return{o,t}}
-function renderSetup(){setTimeout(cfBackups,0);const v=$('#v-setup'),s=cur();const st=Object.values(ST.stocks);
+function renderSetup(){setTimeout(cfBackups,0);setTimeout(cfRuns,0);const v=$('#v-setup'),s=cur();const st=Object.values(ST.stocks);
   const prof=s?`<h2>Stock profile</h2><div class="grid2">${[['name','Company name'],['ticker','NSE symbol'],['symbol','Symbol'],['sector','Sector']].map(([k,l])=>`<div class="field"><label for="s-${k}">${l}</label><input id="s-${k}" data-bind="${k}" value="${esc(s.main[k])}"></div>`).join('')}<div class="field"><label for="s-idx">Compare with index</label><input id="s-idx" list="idxList" data-bind="index" value="${esc(s.main.index)}"><datalist id="idxList">${BSEIDX.map(x=>`<option value="${x}">`).join('')}</datalist></div><div class="field"><label for="s-band">Price band (circuit)</label><select id="s-band" data-bind="band">${[['','Not sure'],['20','20%'],['10','10%'],['5','5%'],['2','2%']].map(([v,l])=>`<option value="${v}"${String(s.main.band)===v?' selected':''}>${l}</option>`).join('')}</select></div></div><p class="sm mute">This app studies one stock: BSE Ltd. Its shares and options trade on NSE under the symbol BSE.</p>`:'';
   const ser=k=>{const r=s&&s.series[k]?.rows;return r&&r.length?`${r.length} days, ${fmtD(r[0][0])} to ${fmtD(r[r.length-1][0])}`:'none loaded'};
   v.innerHTML=`${prof}${s?`<h2>Daily price data</h2><p class="sm">Prices make every event move exact (next day, 1 week, 1 month, run-up before, and vs the index). On nseindia.com, search BSE, open Historical data, pick the dates and download the CSV. For ${esc(s.main.index||'the index')}, use nseindia.com → Indices → historical data. Investing.com and Yahoo Finance files also work. Columns needed: a date and a close. Daily closes from the auto-update and “Update prices” are added on top (${s.quotes.length} stored so far).</p>
@@ -821,14 +834,14 @@ function renderSetup(){setTimeout(cfBackups,0);const v=$('#v-setup'),s=cur();con
   <div class="field"><label for="f-index">Index prices (${esc(ser('index'))})</label><input type="file" id="f-index" accept=".csv,.txt,text/csv"><textarea id="t-index" placeholder="…or paste CSV text here" style="min-height:70px;margin-top:6px"></textarea><button class="btn s" data-act="pimp" data-k="index" style="margin-top:6px">Load pasted index prices</button></div></div>`:''}
   <h2>Your stocks</h2>${st.map(x=>`<div class="rule btns" style="justify-content:space-between"><span><b>${esc(x.main.name)}</b> <span class="mute sm">${esc(x.main.ticker)} · ${x.events.length} events · ${x.news.length} news</span></span><span class="btns" style="margin:0">${x.main.id!==ST.cur?`<button class="btn s" data-act="switch" data-id="${esc(x.main.id)}">Open</button>`:'<span class="tag">Open now</span>'}<button class="btn s red" data-act="delstock" data-id="${esc(x.main.id)}">${UI.del===x.main.id?'Tap again: delete everything':'Delete'}</button></span></div>`).join('')||'<p class="mute">None yet.</p>'}
   <div class="btns"><button class="btn" data-act="newstock">Add another stock</button></div>
-  <h2>Backup</h2>${P.db&&P.db.cloudflare?`<p class="sm">Your data is saved in Cloudflare cloud storage, not just on this phone. Every night at about 11:47 PM a full backup of that day is saved there too. Old backups are never deleted, and anything the app deletes is kept in a trash table. The last 3 days are also kept on this device.</p><div id="cfBk" class="sm">Loading cloud backups…</div>`:`<p class="sm">Your data is kept in three places: the cloud database, a daily backup file in your Google Drive (folder “Deep Study backups”, made by the after-close task), and the last 3 days on this device. To restore, paste a backup file’s text below, or use a device backup.</p>`}${devBackups().length?`<div class="btns">${devBackups().map((x,i)=>`<button class="btn ghost" data-act="devrestore" data-i="${i}">Restore device backup of ${esc(fmtD(String(x.at).slice(0,10)))}</button>`).join('')}</div>`:''}${s?`<div class="btns"><button class="btn" data-act="copyjson">Copy backup</button><button class="btn" data-act="dlbackup">Download backup file</button><button class="btn ghost" data-act="prune">Remove dismissed news</button></div>`:''}<textarea id="impT" placeholder="Paste a backup here" style="min-height:70px"></textarea><div class="btns"><button class="btn" data-act="importjson">Restore from pasted backup</button></div>
+  <h2>Backup</h2>${P.db&&P.db.cloudflare?`<p class="sm">Your data is saved in Cloudflare cloud storage, not just on this phone. Every night at about 11:47 PM a full backup of that day is saved there too. Old backups are never deleted, and anything the app deletes is kept in a trash table. The last 3 days are also kept on this device.</p><div id="cfBk" class="sm">Loading cloud backups…</div><h2>Automatic runs</h2><p class="sm">Cloudflare runs the app by itself on weekdays: 8:41 am (overnight news, decisions before the open) and 4:04 pm (prices, news, scoring, learning, daily email). Nothing needs to be open.</p><div id="cfRuns" class="sm">Loading…</div>`:`<p class="sm">Your data is kept in three places: the cloud database, a daily backup file in your Google Drive (folder “Deep Study backups”, made by the after-close task), and the last 3 days on this device. To restore, paste a backup file’s text below, or use a device backup.</p>`}${devBackups().length?`<div class="btns">${devBackups().map((x,i)=>`<button class="btn ghost" data-act="devrestore" data-i="${i}">Restore device backup of ${esc(fmtD(String(x.at).slice(0,10)))}</button>`).join('')}</div>`:''}${s?`<div class="btns"><button class="btn" data-act="copyjson">Copy backup</button><button class="btn" data-act="dlbackup">Download backup file</button><button class="btn ghost" data-act="prune">Remove dismissed news</button></div>`:''}<textarea id="impT" placeholder="Paste a backup here" style="min-height:70px"></textarea><div class="btns"><button class="btn" data-act="importjson">Restore from pasted backup</button></div>
   <h2>Status</h2><p class="sm">Storage: <b>${P.db?'cloud (synced across your devices)':P.dbState==='wait'?'connecting…':'this device only'}</b> · AI: <b>${P.aiState==='on'?'on'+(self.deepstudyCalls?' ('+self.deepstudyCalls()+' calls on this device)':''):P.aiState==='wait'?'connecting…':'off'}</b> · Web search for AI: <b>${P.aiWeb?'on':'off'}</b></p>`}
 
 /* ---------- router ---------- */
 function renderTabs(){$('#tabs').innerHTML=TABS.map(([k,l])=>`<a href="#${k}" class="${UI.tab===k?'on':''}"${UI.tab===k?' aria-current="page"':''}>${l}</a>`).join('')}
 const VIEWS={today:renderToday,brain:renderBrain,memory:renderMemory,options:renderOptions,expect:renderExpect,macro:renderMacro,study:renderStudy,plan:renderPlan,ask:renderAsk,setup:renderSetup};
 function renderView(){TABS.forEach(([k])=>{const el=$('#v-'+k);if(el)el.classList.toggle('on',k===UI.tab)});try{VIEWS[UI.tab]()}catch(e){$('#v-'+UI.tab).innerHTML='<div class="alert">Something went wrong drawing this tab. Your data is safe. Try another tab or reload.</div>';console.error(e)}}
-function renderAll(){try{renderTop();drawHero();renderStats();renderTabs();renderView();setSync()}catch(e){console.error(e)}}
+function renderAll(){if(HL)return;try{renderTop();drawHero();renderStats();renderTabs();renderView();setSync()}catch(e){console.error(e)}}
 function routeFromHash(){const h=(location.hash||'').replace('#','');if(VIEWS[h]&&h!==UI.tab){UI.tab=h;UI.del=null;renderTabs();renderView();const t=document.querySelector('.tabs');if(t){const y=t.getBoundingClientRect().top+window.scrollY;if(window.scrollY>y+2)window.scrollTo(0,y)}}}
 
 /* ---------- AI actions ---------- */
@@ -896,7 +909,17 @@ function processPending(s){if(!s)return 0;const m=s.main;let k=0;
     if(n.brainP==null&&brain(s,n.date).n>=3){n.brainP=+predict(s,n,n.date).p1.toFixed(2);ch=true}if(ch)mark(pathItem(m.id,'news',n.id));
     if(m.auto.on!==false&&!s.trades.some(t=>t.auto&&t.newsId===n.id)&&daysBetween(n.fetched||n.date,today())<=30){if(openDecision(s,n))k++}});
   k+=refreshOutcomes(s);k+=resolveDecisions(s);return k}
-function processAll(){let k=0;Object.values(ST.stocks).forEach(s=>{try{k+=processPending(s)}catch(e){console.error(e)}});if(k)renderAll();return k}
+function processAll(){let k=0;Object.values(ST.stocks).forEach(s=>{try{k+=processPending(s);recordLearning(s)}catch(e){console.error(e)}});if(k)renderAll();return k}
+/* ---------- learning diary: one line per day of what the app knows, so progress can be compared day by day ---------- */
+function learnStats(s){const b=brain(s),cal=aiCal(s),live=liveStats(s),vs=baselines(s),r=v=>v==null||!isFinite(v)?null:+(+v).toFixed(2);
+  const top=Object.entries(b.W[5]||{}).filter(([k])=>k!=='bias'&&(b.N[k]||0)>=2).sort((a,c)=>Math.abs(c[1])-Math.abs(a[1])).slice(0,5).map(([k,v])=>[cueName(k),r(v)]);
+  const fair=s.news.filter(n=>!n.hs&&usable(n.actual));
+  return{date:today(),events:b.n,err1:r(b.maeH&&b.maeH[1]),err5:r(b.maeH&&b.maeH[5]),aiN:cal.n,aiScale:r(cal.k),aiHit:cal.rate,fairNews:fair.length,
+    closed:live.closed,winRate:live.rate,avg:r(vs.app.avg),verdict:vs.verdict.code,mistakes:s.news.filter(n=>n.mistake).length,lessons:s.news.filter(n=>len(n.lesson)).length+s.events.filter(e=>len(e.lesson)&&!e.fromNews).length,top}}
+function recordLearning(s){const m=s.main;if(!s.events.length&&!s.news.length)return;const x=learnStats(s);const a=m.learnLog;const last=a[a.length-1];
+  if(last&&last.date===x.date){if(JSON.stringify(last)===JSON.stringify(x))return;a[a.length-1]=x}else a.push(x);if(a.length>1500)a.splice(0,a.length-1500);mark(pathMain(m.id))}
+function learnHTML(s){const a=(s.main.learnLog||[]).slice(-10).reverse();if(!a.length)return '';const f=v=>v==null?'—':v;
+  return `<h3>Learning diary</h3><p class="sm mute">One line per day. Brain error = average miss in % (lower is better). AI scale = how much the AI's guesses are shrunk or stretched to match real moves.</p><div style="overflow-x:auto"><table class="tw"><tr><th>Day</th><th>Events</th><th>Brain error 1d / 1w</th><th>AI scale</th><th>AI right</th><th>Fair trades</th><th>Win rate</th><th>Lessons</th></tr>${a.map(x=>`<tr><td>${fmtD(x.date)}</td><td>${f(x.events)}</td><td>${f(x.err1)} / ${f(x.err5)}</td><td>${f(x.aiScale)}</td><td>${x.aiHit==null?'—':x.aiHit+'%'}</td><td>${f(x.closed)}</td><td>${x.winRate==null?'—':x.winRate+'%'}</td><td>${f(x.lessons)}</td></tr>`).join('')}</table></div>`}
 async function fetchQuotes(st){const s=cur(),m=s.main;const prompt=`Today is ${today()}. Find the official daily closing prices on NSE for ${who(m)} and for the ${m.index||'Nifty 50'} index, for the last 10 trading days up to today.
 Good sources: nseindia.com, Google Finance (BSE:NSE for the stock, NIFTY_50:INDEXNSE for Nifty 50), Moneycontrol, Economic Times, Business Standard. Only include closes you actually found with their dates. Never estimate or fill gaps.
 ${ONLYJSON} {"stock":[{"date":"YYYY-MM-DD","close":0}],"index":[{"date":"YYYY-MM-DD","close":0}],"sources":["https://..."]}`;
@@ -1036,6 +1059,7 @@ Use null when unknown. If the stock has no listed options, set note to "no optio
  switch:(b,d)=>{ST.cur=d.id;UI.sel=null;UI.quiz=null;UI.chat=[];saveLocal();renderAll()},newstock:()=>{ST.cur=null;saveLocal();window.scrollTo(0,0);renderAll()},
  delstock:(b,d)=>{if(UI.del!==d.id){UI.del=d.id;b.textContent='Tap again: delete everything';return}UI.del=null;const s=ST.stocks[d.id];if(!s)return;const paths=[pathMain(d.id)];COLLS.forEach(c=>s[c].forEach(x=>paths.push(pathItem(d.id,c,x.id))));Object.keys(s.series).forEach(k=>paths.push(pathItem(d.id,'series',k)));delete ST.stocks[d.id];paths.forEach(p=>mark(p));if(ST.cur===d.id)ST.cur=Object.keys(ST.stocks)[0]||null;renderAll();toast('Stock deleted')},
  copyjson:async()=>{const s=cur();try{await navigator.clipboard.writeText(JSON.stringify(s));toast('Backup copied. Paste it somewhere safe.')}catch(e){const t=$('#impT');if(t){t.value=JSON.stringify(s);t.select()}toast('Copy was blocked; the backup is in the box below, select and copy it.')}},
+ cfrun:async(b,d)=>{if(!confirm('Run the '+(d.m==='pre'?'pre-market':'after-close')+' job now? It takes 1 to 3 minutes and uses your Claude API credit.'))return;await withBusy('Running',async()=>{const r=await fetch('/api/run?mode='+d.m,{method:'POST',headers:{'x-app-key':P.db.pw()}});const x=await r.json();if(x.skipped){toast('A run is already going. Try again in a few minutes.');return}if(x.error&&!x.report)throw new Error(x.error);toast(x.ok?'Run finished. Reloading…':'Run stopped: '+(x.report&&x.report.error||'unknown'));if(x.ok)setTimeout(()=>location.reload(),1200)});cfRuns()},
  cfnow:async()=>{try{const r=await fetch('/api/backups/now',{method:'POST',headers:{'x-app-key':P.db.pw()}});const d=await r.json();if(d.error)throw new Error(d.error);toast(d.skipped?'Nothing to back up yet.':'Cloud backup saved for '+fmtD(d.day)+'.');cfBackups()}catch(e){toast('Backup failed: '+e.message)}},
  cfrestore:async()=>{const day=$('#cfDay')&&$('#cfDay').value;if(!day)return;if(!confirm('Restore the cloud backup from '+fmtD(day)+'? It replaces the current data for the stocks in it. Today’s data is backed up first, so nothing is lost.'))return;try{if(day!==today()){const r=await fetch('/api/backups/now',{method:'POST',headers:{'x-app-key':P.db.pw()}});const d=await r.json();if(d.error)throw new Error('Could not back up today first: '+d.error)}const {o}=await cfGet(day);const k=restoreBackup(o);toast(k?'Backup restored':'That backup is empty.')}catch(e){toast(e.message)}},
  cfdownload:async()=>{const day=$('#cfDay')&&$('#cfDay').value;if(!day)return;try{const {t}=await cfGet(day);const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t],{type:'application/json'}));a.download='deep-study-backup-'+day+'.json';document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000)}catch(e){toast(e.message)}},
@@ -1078,7 +1102,41 @@ function start(d){d=d||{};loadLocal();if(Array.isArray(d.chat))UI.chat=d.chat.sl
     try{await flush();if(P.dirty.size){setSync('Saved on this device; cloud sync will retry');return}const {out,cache}=await withTimeout(loadCloud(),20000);
       if(!Object.keys(out).length&&Object.keys(ST.stocks).length&&db.cloudflare){Object.values(ST.stocks).forEach(markAll);toast('Copying your data from this phone to cloud storage…')}else if(Object.keys(out).length||!cache){const keep=ST.cur;ST.stocks=out;ST.cur=out[keep]?keep:Object.keys(out)[0]||null;EVV++;saveLocal();renderAll()}autoBackup();processAll();setSync();P.loaded=true}catch(e){setSync('Saved on this device; cloud sync will retry');setTimeout(()=>{flush()},15000)}}).catch(()=>{P.dbState='off';setSync()});
   Promise.resolve(use('sample')).then(async sm=>{if(!sm){P.aiState='off';renderAll();return}P.ai=sm;P.aiState='on';try{const l=await sm.limits();P.aiWeb=!!(l&&l.webSearch)}catch(e){P.aiWeb=false}renderAll()}).catch(()=>{P.aiState='off';renderAll()})}
-self.__deepstudy={idle:()=>!!P.loaded&&!P.flushing&&!P.dirty.size,loaded:()=>!!P.loaded,dirty:()=>P.dirty.size,state:()=>ST,summary:()=>Object.values(ST.stocks).map(s=>({id:s.main.id,name:s.main.name,live:liveStats(s),vs:baselines(s),open:s.trades.filter(t=>t.auto&&t.status==='open').map(t=>({date:t.date,headline:t.headline,sit:t.sit,v:t.v,strat:t.strat&&t.strat.k||null})),closed:s.trades.filter(t=>t.auto&&t.status==='closed').map(t=>({date:t.date,closed:t.closed,headline:t.headline,sit:t.sit,v:t.v,move:t.move,raw:t.raw,vsIndex:!!t.vsIndex,pnl:t.pnl,win:t.win,late:!counted(t),optRet:t.optRet}))}))};
+/* ---------- automatic runs (used by the Cloudflare Worker on a schedule, and by "Run now") ----------
+   mode 'pre'  : before the market opens - news only, so decisions are made in time
+   mode 'close': after the close - prices, news, outcomes, lessons from mistakes, scoring, learning diary
+   Weekly on Mondays the close run also refreshes expectations (with option IV), the calendar and macro. */
+async function autoRun(mode){const rep={mode,at:new Date().toISOString(),day:today(),steps:[],errors:[],notes:[],stocks:[]};
+  const step=async(name,fn)=>{try{const r=await fn();rep.steps.push([name,r==null?'ok':r]);return r}catch(e){const m=(e&&e.message)||String(e);if(/estimated|not find the price reaction/i.test(m))rep.notes.push(name+': '+m);else rep.errors.push(name+': '+m)}};
+  for(const s of Object.values(ST.stocks)){ST.cur=s.main.id;const before=new Set(s.trades.map(t=>t.id)),closedBefore=new Set(s.trades.filter(t=>t.status==='closed').map(t=>t.id)),newsBefore=new Set(s.news.map(n=>n.id)),lessonsBefore=new Set(s.news.filter(n=>len(n.lesson)).map(n=>n.id));
+    const lastQ=lastQuote(s);
+    if(mode==='close'){await step('prices',()=>fetchQuotes(()=>{}));}
+    await step('news',()=>fetchNews(()=>{}));
+    processPending(s);
+    if(mode==='close'){
+      const left=s.news.filter(n=>!n.actual&&n.status!=='dismissed'&&daysBetween(n.date||today(),today())>=4&&!seriesCovers(s,n.date)).sort(byDate).slice(0,2);
+      for(const n of left)await step('outcome',()=>aiOutcome(s,n,()=>{}));
+      const pm=s.news.filter(n=>n.mistake&&!len(n.lesson)&&n.status!=='dismissed').slice(0,2);
+      for(const n of pm)await step('lesson',()=>postMortem(s,n,()=>{}));
+      const dow=new Date(Date.parse(today()+'T12:00:00Z')).getUTCDay();const old=x=>!x||daysBetween(String(x).slice(0,10),today())>=6;
+      if(dow===1||old(latestSnap(s)&&latestSnap(s).at))await step('expectations',()=>fetchSnap(()=>{}));
+      if(dow===1||old(s.main.calAt))await step('calendar',()=>fetchCal(()=>{}));
+      if(dow===1||old(s.main.macro&&s.main.macro.at))await step('macro',()=>fetchMacro(()=>{}));
+      resolveDecisions(s)}
+    processPending(s);recordLearning(s);
+    const lq=lastQuote(s);
+    rep.stocks.push({id:s.main.id,name:s.main.name,
+      close:lq?{date:lq.id,close:num(lq.close),idx:num(lq.idx),prev:lastQ&&lastQ.id!==lq.id?{date:lastQ.id,close:num(lastQ.close),idx:num(lastQ.idx)}:null}:null,
+      newNews:s.news.filter(n=>!newsBefore.has(n.id)).map(n=>({headline:n.headline,date:n.date,category:n.category,surprise:n.surprise,expected:n.expected,threat:n.threat,source:n.source,hs:!!n.hs})),
+      opened:s.trades.filter(t=>t.auto&&!before.has(t.id)).map(t=>({date:t.date,headline:t.headline,sit:t.sit,v:t.v,strat:t.strat&&STRATS[t.strat.k]?STRATS[t.strat.k].name:null,counted:counted(t)})),
+      scored:s.trades.filter(t=>t.auto&&t.status==='closed'&&!closedBefore.has(t.id)).map(t=>({date:t.date,headline:t.headline,sit:t.sit,move:t.move,raw:t.raw,vsIndex:!!t.vsIndex,pnl:t.pnl,win:t.win,counted:counted(t),optRet:t.optRet})),
+      newLessons:s.news.filter(n=>len(n.lesson)&&!lessonsBefore.has(n.id)).map(n=>({headline:n.headline,lesson:n.lesson,why:n.postmortem||''})),
+      allLessons:[...new Set([...s.news.filter(n=>len(n.lesson)).map(n=>n.lesson),...s.events.filter(e=>len(e.lesson)&&!e.fromNews).map(e=>e.lesson)])].slice(-5),
+      live:liveStats(s),vs:baselines(s),learnToday:(s.main.learnLog||[]).slice(-1)[0]||null,learnBefore:(s.main.learnLog||[]).filter(x=>x.date<today()).slice(-1)[0]||null,
+      open:s.trades.filter(t=>t.auto&&t.status==='open').length,events:s.events.length,news:s.news.length,
+      next:(s.main.calendar||[]).filter(e=>e.date>=today()).slice(0,3)})}
+  rep.log=(P.log||[]).slice(-20);return rep}
+self.__deepstudy={run:autoRun,aiReady:()=>!!P.ai,flushNow:async()=>{for(let i=0;i<20&&P.dirty.size;i++){await flush();if(P.dirty.size)await new Promise(r=>setTimeout(r,50))}return P.dirty.size},idle:()=>!!P.loaded&&!P.flushing&&!P.dirty.size,loaded:()=>!!P.loaded,dirty:()=>P.dirty.size,state:()=>ST,summary:()=>Object.values(ST.stocks).map(s=>({id:s.main.id,name:s.main.name,live:liveStats(s),vs:baselines(s),learnToday:(s.main.learnLog||[]).slice(-1)[0]||null,learnBefore:(s.main.learnLog||[]).filter(x=>x.date<today()).slice(-1)[0]||null,needLesson:s.news.filter(n=>n.mistake&&!len(n.lesson)&&n.status!=='dismissed').slice(0,5).map(n=>({id:n.id,date:n.date,headline:n.headline,why:n.mistakeWhy,actual:n.actual?{m1:n.actual.m1,m5:n.actual.m5,a5:n.actual.a5}:null,expected:n.expected||null})),open:s.trades.filter(t=>t.auto&&t.status==='open').map(t=>({date:t.date,headline:t.headline,sit:t.sit,v:t.v,strat:t.strat&&t.strat.k||null})),closed:s.trades.filter(t=>t.auto&&t.status==='closed').map(t=>({date:t.date,closed:t.closed,headline:t.headline,sit:t.sit,v:t.v,move:t.move,raw:t.raw,vsIndex:!!t.vsIndex,pnl:t.pnl,win:t.win,late:!counted(t),optRet:t.optRet}))}))};
 const H=self.claude&&self.claude.hot;if(H&&H.snapshot)H.snapshot(()=>({tab:UI.tab,chat:UI.chat.slice(-20),draft:($('#askIn')&&$('#askIn').value)||''}));
 if(H&&H.ready)H.ready(d=>start(d||{}));else start((H&&H.data)||{});
 }
