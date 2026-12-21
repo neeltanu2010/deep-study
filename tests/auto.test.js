@@ -18,7 +18,7 @@ const realDir = process.env.REALDATA || '/home/claude/realdata';
 const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
 (async () => {
   const W = (await import(path.join(dir, 'worker.mjs'))).default;
-  const D1 = fakeD1(); const env = { ANTHROPIC_API_KEY: 'k', APP_PASSWORD: 'pw', DB: D1, ASSETS: { fetch: async () => new Response('asset') } };
+  const D1 = fakeD1(); const env = { RETRY_MS: 1, ANTHROPIC_API_KEY: 'k', APP_PASSWORD: 'pw', DB: D1, ASSETS: { fetch: async () => new Response('asset') } };
   // seed: stock + real collections if present, else a small made-up set
   await W.fetch(new Request('https://x.example/api/db', { method: 'POST', headers: { 'x-app-key': 'pw' }, body: JSON.stringify({ op: 'list', parent: 'stocks' }) }), env);
   const put = (p, d) => D1.raw.prepare('INSERT OR REPLACE INTO docs (path,parent,data,at) VALUES (?,?,?,?)').run(p, p.slice(0, p.lastIndexOf('/')), JSON.stringify(d), 'x');

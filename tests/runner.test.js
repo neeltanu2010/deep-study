@@ -3,10 +3,11 @@
 // by itself when the old model names are retired.
 const { DatabaseSync } = require('node:sqlite');
 let errors = []; const ok = (c, m) => { if (!c) { errors.push(m); console.log('FAIL', m); } else console.log('ok  ', m); };
+const D1N = { n: 0 };
 function fakeD1() {
   const db = new DatabaseSync(':memory:');
-  const stmt = (sql, args = []) => ({ bind: (...a) => stmt(sql, a), run: async () => { db.prepare(sql).run(...args); return { success: true }; }, all: async () => ({ results: db.prepare(sql).all(...args).map(r => ({ ...r })) }), first: async () => { const r = db.prepare(sql).get(...args); return r ? { ...r } : null; }, _x: () => db.prepare(sql).run(...args) });
-  return { prepare: sql => stmt(sql), batch: async list => { db.exec('BEGIN'); try { list.forEach(s => s._x()); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; } return list.map(() => ({ success: true })); }, raw: db };
+  const stmt = (sql, args = []) => ({ bind: (...a) => stmt(sql, a), run: async () => { D1N.n++; const r = db.prepare(sql).run(...args); return { success: true, meta: { changes: r.changes } }; }, all: async () => { D1N.n++; return { results: db.prepare(sql).all(...args).map(r => ({ ...r })) }; }, first: async () => { D1N.n++; const r = db.prepare(sql).get(...args); return r ? { ...r } : null; }, _x: () => db.prepare(sql).run(...args) });
+  return { prepare: sql => stmt(sql), batch: async list => { D1N.n++; db.exec('BEGIN'); try { list.forEach(s => s._x()); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; } return list.map(() => ({ success: true })); }, raw: db };
 }
 // a clock we can move (the Worker reads the global Date)
 const RD = Date; let OFF = 0;
@@ -19,8 +20,8 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   const D1 = fakeD1();
   // fake Durable Object namespace: one Runner per name, with alarm storage
   const objs = {};
-  const RUNNER = { idFromName: n => n, get: id => { if (!objs[id]) { const store = new Map(); let alarm = null; objs[id] = { alarmAt: () => alarm, r: new Runner({ storage: { put: async (k, v) => store.set(k, v), get: async k => store.get(k), delete: async k => store.delete(k), setAlarm: async t => { alarm = t; } } }, env) }; } return { fetch: u => objs[id].r.fetch(new Request(u)) }; } };
-  const env = { ANTHROPIC_API_KEY: 'k', APP_PASSWORD: 'pw', DB: D1, RUNNER, ASSETS: { fetch: async () => new Response('x') } };
+  const RUNNER = { idFromName: n => n, get: id => { if (!objs[id]) { const store = new Map(); let alarm = null; objs[id] = { alarmAt: () => alarm, peek: async () => store.get('job'), poke: async j => store.set('job', j), r: new Runner({ storage: { put: async (k, v) => store.set(k, v), get: async k => store.get(k), delete: async k => store.delete(k), setAlarm: async t => { alarm = t; } } }, env) }; } return { fetch: u => objs[id].r.fetch(new Request(u)) }; } };
+  const env = { RETRY_MS: 1, ANTHROPIC_API_KEY: 'k', APP_PASSWORD: 'pw', DB: D1, RUNNER, ASSETS: { fetch: async () => new Response('x') } };
   at('2026-12-22T10:00:00Z');
   await W.fetch(new Request('https://x.example/api/db', { method: 'POST', headers: { 'x-app-key': 'pw' }, body: JSON.stringify({ op: 'list', parent: 'stocks' }) }), env);
   D1.raw.prepare('INSERT INTO docs (path,parent,data,at) VALUES (?,?,?,?)').run('stocks/BSE', 'stocks', JSON.stringify({ name: 'BSE Ltd', ticker: 'BSE', symbol: 'BSE', index: 'Nifty 50' }), 'x');
@@ -46,6 +47,7 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   ok(runs.length === 1 && runs[0].mode === 'close' && runs[0].ok === 1, 'the alarm ran the after-close job');
   ok(models.includes('claude-sonnet-9-9') && D1.raw.prepare("SELECT v FROM config WHERE k='model'").get().v === 'claude-sonnet-9-9', 'old model names retired: it found and saved the newest Sonnet by itself');
   ok(mails.length === 1 && /Deep Study daily report/.test(mails[0].subject), 'daily master email sent');
+  console.log('     (database calls so far: ' + D1N.n + ')');
   await objs.close.r.alarm();
   ok(D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n === 1, 'an alarm with no job does nothing (no double runs)');
 
@@ -58,8 +60,11 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   // 3. next weekday the after-close run never happened: the nightly job runs it by itself
   at('2026-12-23T18:17:00Z');
   await objs.nightly.r.fetch(new Request('https://runner/start?mode=nightly')); await objs.nightly.r.alarm();
-  runs = D1.raw.prepare("SELECT mode, ok, at FROM runs WHERE at >= '2026-12-23'").all();
-  ok(runs.some(r => r.mode === 'close' && r.ok === 1), 'self-healing: the missed after-close run was done at night');
+  ok(objs.catchup && objs.catchup.alarmAt(), 'the missed after-close run is started as its own job (its own 15 minutes)');
+  let mb = mails.length; await objs.catchup.r.alarm();
+  runs = D1.raw.prepare("SELECT mode, ok, at, report FROM runs WHERE at >= '2026-12-23'").all();
+  ok(runs.some(r => r.mode === 'close' && r.ok === 1 && JSON.parse(r.report).catchup), 'self-healing: the missed after-close run was done at night');
+  ok(mails.length === mb + 1 && /catch-up/.test(mails[mb].text), 'the catch-up run sends the day\'s one email and says it was a catch-up');
 
   // 4. Saturday night: weekly summary
   at('2026-12-26T18:17:00Z'); const before = mails.length;
@@ -83,23 +88,48 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   const prevFetch = global.fetch;
   global.fetch = async (u, o) => { if (broke && String(u).includes('/v1/messages')) return new Response(JSON.stringify({ error: { type: 'billing_error', message: 'Your credit balance is too low to access the Anthropic API.' } }), { status: 400 }); return prevFetch(u, o); };
   at('2026-12-29T10:34:00Z'); let n0 = mails.length;
-  let rr = await (await W.fetch(new Request('https://x.example/api/run?mode=close', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
+  let rr = await (await W.fetch(new Request('https://x.example/api/run?mode=close&wait=1', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
   ok(rr.ok && mails.length === n0 + 1 && /credit has run out/.test(mails[n0].subject) && /CREDIT HAS RUN OUT/.test(mails[n0].text), 'credit ran out: one master email, with the warning at the top');
   broke = false; at('2026-12-30T10:34:00Z'); n0 = mails.length;
-  rr = await (await W.fetch(new Request('https://x.example/api/run?mode=close', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
+  rr = await (await W.fetch(new Request('https://x.example/api/run?mode=close&wait=1', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
   ok(mails.length === n0 + 1 && /working again/.test(mails[n0].text) && !/run out/.test(mails[n0].subject), 'credit back: the next master email says it works again');
   // 4d. a day when the after-close run cannot run at all: the night job still sends that day's (short) master email
   at('2026-12-31T18:17:00Z'); n0 = mails.length; const key = env.ANTHROPIC_API_KEY; env.ANTHROPIC_API_KEY = '';
-  await objs.nightly.r.fetch(new Request('https://runner/start?mode=nightly')); await objs.nightly.r.alarm();
+  await objs.nightly.r.fetch(new Request('https://runner/start?mode=nightly')); await objs.nightly.r.alarm(); await objs.catchup.r.alarm();
   env.ANTHROPIC_API_KEY = key;
   ok(mails.length === n0 + 1 && /did not finish/.test(mails[n0].subject), 'run could not finish: exactly one short master email that night');
   global.fetch = prevFetch;
   // 5. monthly AI budget reached: keeps trading, skips extra research
   at('2027-01-04T10:34:00Z');
   D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('max_calls_month','1'),('calls:2027-01','999')").run();
-  const r = await (await W.fetch(new Request('https://x.example/api/run?mode=close', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
+  const r = await (await W.fetch(new Request('https://x.example/api/run?mode=close&wait=1', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
   ok(r.ok && r.report.notes.some(n => /budget/i.test(n)) && r.report.stocks[0].studied.length === 0, 'over the monthly AI budget: still runs, skips extra research');
   ok(objs['manual-close'], '"Run now" also runs inside the Durable Object');
+  ok(r.report.calls && r.report.calls.requests <= 45, 'a run stays inside the free plan\'s 50 outside requests (' + (r.report.calls && r.report.calls.requests) + ' to Claude)');
+  // 6. "Run now" from the app starts in the background and returns at once; the alarm does the work
+  at('2027-01-05T10:34:00Z'); D1.raw.prepare("DELETE FROM config WHERE k IN ('max_calls_month','calls:2027-01')").run();
+  let st = await (await W.fetch(new Request('https://x.example/api/run?mode=close', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
+  ok(st.started === true && objs['manual-close'].alarmAt(), '"Run now" starts in the background (no long wait in the browser)');
+  let n1 = D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n; await objs['manual-close'].r.alarm();
+  ok(D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n === n1 + 1, 'the background "Run now" job ran');
+  // 7. a run that was cut off (Cloudflare restarted the object) is tried once more and may take over its own lock; never a third time
+  at('2027-01-06T10:34:00Z');
+  const store = objs['manual-close'];
+  await store.r.fetch(new Request('https://runner/start?mode=close')); const job = await store.peek();
+  job.tries = 1; await store.poke(job); D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('lock', ?)").run(new Date().toISOString() + '|' + job.token);
+  n1 = D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n; await store.r.alarm();
+  ok(D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n === n1 + 1, 'a cut-off run is retried and takes over its own lock');
+  await store.r.fetch(new Request('https://runner/start?mode=close')); const j2 = await store.peek(); j2.tries = 2; await store.poke(j2);
+  n1 = D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n; await store.r.alarm();
+  ok(D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n === n1 && !(await store.peek()), 'never a third try');
+  D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('lock', ?)").run(new Date().toISOString() + '|someone-else');
+  st = await (await W.fetch(new Request('https://x.example/api/run?mode=close&wait=1', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
+  ok(st.skipped, 'a second run never starts while another holds the lock');
+  D1.raw.prepare("DELETE FROM config WHERE k = 'lock'").run();
+  // 8. the cron line decides the job, even if Cloudflare starts it late in the next hour
+  p = null; await W.scheduled({ cron: '34 10 * * MON-FRI', scheduledTime: Date.UTC(2027, 0, 6, 11, 2) }, env, { waitUntil: x => { p = x; } }); await p;
+  ok(objs.close.alarmAt() && (await objs.close.peek()).mode === 'close', 'a late cron still starts the after-close job');
+  await objs.close.r.alarm();
 
   console.log('\nERRORS:', errors.length); process.exit(errors.length ? 1 : 0);
 })().catch(e => { console.log('CRASH', e); process.exit(1); });

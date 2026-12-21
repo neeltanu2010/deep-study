@@ -47,7 +47,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 export async function runApp({ db, sample, mode, flags = {} }) {
   const limits = async () => ({ webSearch: true });
   const smp = Object.assign(async (p, o) => sample(p, o), { limits });
-  const claude = { headless: true, lowBudget: !!flags.lowBudget, use: async n => (n === 'db' ? db : n === 'sample' ? smp : null) };
+  const claude = { headless: true, lowBudget: !!flags.lowBudget, callsLeft: typeof flags.callsLeft === 'function' ? flags.callsLeft : undefined,
+    runMinutes: flags.minutes || 0, use: async n => (n === 'db' ? db : n === 'sample' ? smp : null) };
   const G = makeEnv(claude);
   bootApp(G);
   const E = G.self.__deepstudy;

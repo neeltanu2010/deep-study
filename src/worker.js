@@ -3,10 +3,14 @@
 // full weekly copies in a second database (binding ARCHIVE) and a weekly copy by email,
 // and the automatic runs (cron): before the open, after the close (with the daily email), and the nightly backup.
 // Secrets (set in Cloudflare, never in code): ANTHROPIC_API_KEY, APP_PASSWORD, optional RESEND_API_KEY.
+// Free-plan limits it is built for: 50 outside requests per run (AI_FETCH_LIMIT), 30 s of computing per Durable Object run,
+// 15 minutes per alarm, 500 MB per database.
 import { runApp } from './headless.js';
 const MODELS = ['claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-opus-5-5']; // first one that the API accepts
 const MAX_BODY = 400000;      // characters of prompt we accept
 const MAX_TOKENS = 6000;
+const AI_FETCH_LIMIT = 32;    // a run starts no new AI call after this many requests to Claude (Cloudflare free plan: 50 outside requests per run)
+const bytes = t => new TextEncoder().encode(t).length; // D1 limits rows in bytes, not characters
 
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
 
@@ -30,19 +34,21 @@ function toMessages(prompt) {
 let MODEL_OK = null;
 const WEB_TOOLS = ['web_search_20250305', 'web_search_20260209'];
 // Fetch with a time limit, so one slow answer can never block a whole run.
-async function timedFetch(url, opts, ms) {
+async function timedFetch(url, opts, ms, ctr) {
+  if (ctr) ctr.n++;
   const ac = new AbortController(); const t = setTimeout(() => ac.abort(), ms);
   try { return await fetch(url, { ...opts, signal: ac.signal }); } finally { clearTimeout(t); }
 }
 // Models are retired over time: when none of the known names work, ask the API which models exist and use the newest Sonnet.
-async function discoverModel(env) {
+async function discoverModel(env, ctr) {
   try {
-    const r = await timedFetch('https://api.anthropic.com/v1/models?limit=100', { headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' } }, 30000);
+    const r = await timedFetch('https://api.anthropic.com/v1/models?limit=100', { headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' } }, 30000, ctr);
     const ids = ((await r.json()).data || []).map(x => x.id);
     return ids.find(i => /sonnet/.test(i)) || ids.find(i => /opus/.test(i)) || ids[0] || null;
   } catch (e) { return null; }
 }
-async function callClaude(env, messages, web) {
+const isBilling = d => !!(d && d.error && (d.error.type === 'billing_error' || /credit balance|billing/i.test(d.error.message || '')));
+async function callClaude(env, messages, web, ctr) {
   let last = null;
   if (!MODEL_OK && env.DB) { try { MODEL_OK = await cfg(env, 'model'); } catch (e) {} }
   const tryModel = async (model, tool) => {
@@ -54,7 +60,7 @@ async function callClaude(env, messages, web) {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
         body: JSON.stringify(body),
-      }, 240000);
+      }, 240000, ctr);
     } catch (e) { return { r: { ok: false, status: 504 }, data: { error: { message: 'Claude took too long to answer.' } } }; }
     const data = await r.json().catch(() => ({}));
     return { r, data };
@@ -65,12 +71,13 @@ async function callClaude(env, messages, web) {
   for (const model of list) {
     for (const tool of web ? WEB_TOOLS : [null]) {
       last = await tryModel(model, tool);
+      if (isBilling(last.data)) return last; // out of credit: trying other models or tools only wastes requests
       if (web && toolRefused(last)) continue;
       break;
     }
     if (!notFound(last)) { if (last.r.ok && model !== MODEL_OK) { MODEL_OK = model; } return last; }
   }
-  const found = await discoverModel(env);
+  const found = await discoverModel(env, ctr);
   if (found && !list.includes(found)) {
     last = await tryModel(found, WEB_TOOLS[0]);
     if (last.r.ok) { MODEL_OK = found; if (env.DB) { try { await setCfg(env, 'model', found); } catch (e) {} } }
@@ -79,16 +86,16 @@ async function callClaude(env, messages, web) {
 }
 
 // One full answer from Claude: model fallback, web search (dropped if refused), and continuing a paused turn.
-async function askClaude(env, messages, wantWeb) {
+async function askClaude(env, messages, wantWeb, ctr) {
   let msgs = messages, web = wantWeb, blocks = [];
   const usage = { input: 0, output: 0, searches: 0 };
   for (let turn = 0; turn < 4; turn++) {
-    let { r, data } = await callClaude(env, msgs, web);
-    if (!r.ok && web && r.status === 400) { web = false; ({ r, data } = await callClaude(env, msgs, false)); }
+    let { r, data } = await callClaude(env, msgs, web, ctr);
+    if (!r.ok && web && r.status === 400 && !isBilling(data)) { web = false; ({ r, data } = await callClaude(env, msgs, false, ctr)); }
     if (!r.ok) {
       const msg = (data && data.error && data.error.message) || ('Claude API error ' + r.status);
-      const code = /credit balance|billing/i.test(msg) || (data && data.error && data.error.type === 'billing_error') ? 'billing' : r.status === 429 ? 'rate_limited' : r.status === 401 ? 'bad_api_key' : 'upstream';
-      return { error: msg, code };
+      const code = isBilling(data) ? 'billing' : r.status === 429 ? 'rate_limited' : r.status === 401 ? 'bad_api_key' : 'upstream';
+      return { error: msg, code, status: r.status };
     }
     blocks = blocks.concat(Array.isArray(data.content) ? data.content : []);
     const u = data.usage || {}; usage.input += u.input_tokens || 0; usage.output += u.output_tokens || 0; usage.searches += (u.server_tool_use && u.server_tool_use.web_search_requests) || 0;
@@ -115,7 +122,7 @@ function pack(data, web) {
    docs:  the live data, one row per document (same paths as the Claude app's database).
    trash: every document the app deletes is moved here, never thrown away.
    snaps: the first daily full backups (kept); newer backups use history + the archive database (see below). */
-const SEG = /^[A-Za-z0-9_.:@-]{1,120}$/;
+const SEG = /^[A-Za-z0-9_.:@~+-]{1,120}$/;
 const MAX_DOC = 1900000;        // characters per document (D1 row limit is about 2 MB)
 const PART = 1500000;           // characters per backup part
 const READY = new WeakMap();
@@ -143,19 +150,32 @@ async function handleDb(request, env) {
   const now = new Date().toISOString();
   if (b.op === 'list') {
     if (!validPath(b.parent, true)) return json({ error: 'Bad collection path.', code: 'invalid_argument' }, 400);
-    const r = await env.DB.prepare('SELECT path, data FROM docs WHERE parent = ?').bind(b.parent).all();
-    return json({ docs: (r.results || []).map(x => ({ id: x.path.split('/').pop(), data: JSON.parse(x.data) })) });
+    const r = await env.DB.prepare('SELECT path, data, at FROM docs WHERE parent = ?').bind(b.parent).all();
+    return json({ docs: (r.results || []).map(x => ({ id: x.path.split('/').pop(), data: JSON.parse(x.data), at: x.at })) });
   }
   if (!validPath(b.path, false)) return json({ error: 'Bad document path.', code: 'invalid_argument' }, 400);
   const parent = segs(b.path).slice(0, -1).join('/');
   if (b.op === 'set') {
     if (!b.data || typeof b.data !== 'object' || Array.isArray(b.data)) return json({ error: 'Data must be an object.', code: 'invalid_argument' }, 400);
     const txt = JSON.stringify(b.data);
-    if (txt.length > MAX_DOC) return json({ error: 'This item is too large for cloud storage.', code: 'invalid_argument' }, 413);
+    if (bytes(txt) > MAX_DOC) return json({ error: 'This item is too large for cloud storage.', code: 'invalid_argument' }, 413);
+    // 'base' = the version the page last saw. If the automatic run changed the item since, refuse, so the page
+    // reloads instead of overwriting the run's work with an old copy. (Without 'base' the write always goes through.)
+    if (b.base !== undefined) {
+      const r = b.base === null
+        ? await env.DB.prepare('INSERT INTO docs (path, parent, data, at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(path) DO NOTHING').bind(b.path, parent, txt, now).run()
+        : await env.DB.prepare('UPDATE docs SET data = ?1, at = ?2 WHERE path = ?3 AND at = ?4').bind(txt, now, b.path, String(b.base)).run();
+      if (!(r && r.meta && r.meta.changes)) return json({ error: 'This item was changed by the automatic run since you opened the app.', code: 'conflict' }, 409);
+      return json({ ok: true, at: now });
+    }
     await env.DB.prepare('INSERT INTO docs (path, parent, data, at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(path) DO UPDATE SET data = ?3, at = ?4').bind(b.path, parent, txt, now).run();
-    return json({ ok: true });
+    return json({ ok: true, at: now });
   }
   if (b.op === 'delete') {
+    if (b.base != null) {
+      const row = await env.DB.prepare('SELECT at FROM docs WHERE path = ?').bind(b.path).first();
+      if (row && row.at !== String(b.base)) return json({ error: 'This item was changed by the automatic run since you opened the app.', code: 'conflict' }, 409);
+    }
     await env.DB.batch([
       env.DB.prepare('INSERT INTO trash (path, data, deleted) SELECT path, data, ?2 FROM docs WHERE path = ?1').bind(b.path, now),
       env.DB.prepare('DELETE FROM docs WHERE path = ?').bind(b.path),
@@ -212,7 +232,7 @@ async function recordHistory(env) {
   await setup(env);
   const t0 = new Date().toISOString(), last = (await cfg(env, 'hist_at')) || '', day = indiaDay();
   const rows = (await env.DB.prepare('SELECT path, data FROM docs WHERE at >= ?').bind(last).all()).results || [];
-  const dels = (await env.DB.prepare('SELECT DISTINCT path FROM trash WHERE deleted > ?').bind(last).all()).results || [];
+  const dels = (await env.DB.prepare('SELECT DISTINCT path FROM trash WHERE deleted >= ?').bind(last).all()).results || [];
   const live = new Set(rows.map(r => r.path)), still = new Set(((await env.DB.prepare('SELECT path FROM docs').all()).results || []).map(r => r.path));
   const st = [];
   for (const d of dels) if (!live.has(d.path) && !still.has(d.path)) st.push(env.DB.prepare("INSERT OR REPLACE INTO history (path, day, deleted, data) VALUES (?, ?, 1, '')").bind(d.path, day));
@@ -297,7 +317,7 @@ async function d1Db(env) {
     set: async v => {
       if (!validPath(path, false)) throw fail('Bad document path.', 'invalid_argument');
       const txt = JSON.stringify(v);
-      if (txt.length > MAX_DOC) throw fail('This item is too large for cloud storage.', 'invalid_argument');
+      if (bytes(txt) > MAX_DOC) throw fail('This item is too large for cloud storage.', 'invalid_argument');
       mem.set(path, JSON.parse(txt)); ops.set(path, txt);
     },
     delete: async () => { mem.delete(path); ops.set(path, null); },
@@ -313,7 +333,8 @@ async function d1Db(env) {
           st.push(env.DB.prepare('DELETE FROM docs WHERE path = ?').bind(p));
         } else st.push(env.DB.prepare('INSERT INTO docs (path, parent, data, at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(path) DO UPDATE SET data = ?3, at = ?4').bind(p, parentOf(p), txt, now));
       }
-      for (let i = 0; i < st.length; i += 50) await env.DB.batch(st.slice(i, i + 50));
+      // one transaction, so a run saves all of its work or none of it (very large saves are split)
+      for (let i = 0; i < st.length; i += 400) await env.DB.batch(st.slice(i, i + 400));
       const n = ops.size; ops.clear(); return n;
     },
   };
@@ -321,34 +342,38 @@ async function d1Db(env) {
 
 // Daily price history (about 5 years) for the stock and its index, so every event gets real 1-day, 1-week and 1-month moves.
 const INDEX_SYM = { 'nifty 50': '^NSEI', 'nifty': '^NSEI', 'bse sensex': '^BSESN', 'sensex': '^BSESN', 'nifty bank': '^NSEBANK' };
-async function yahooRows(sym) {
+// Indian market closes at 3:30 pm; Yahoo's row for today is final only some time after that.
+const afterClose = (d = new Date()) => { const t = new Date(d.getTime() + 5.5 * 3600e3); return t.getUTCHours() * 60 + t.getUTCMinutes() >= 15 * 60 + 45; };
+async function yahooRows(sym, ctr) {
   for (const host of ['query1', 'query2']) {
     try {
+      if (ctr) ctr.n++;
       const r = await fetch(`https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=5y&interval=1d`, { headers: { 'user-agent': 'Mozilla/5.0 (compatible; DeepStudy/1.0)', accept: 'application/json' } });
       if (!r.ok) continue;
       const d = await r.json(); const res = d && d.chart && d.chart.result && d.chart.result[0]; if (!res) continue;
       const ts = res.timestamp || [], cl = (((res.indicators || {}).quote || [])[0] || {}).close || [], off = (res.meta && res.meta.gmtoffset) || 19800;
       const map = new Map();
       ts.forEach((t, i) => { const c = cl[i]; if (c != null && c > 0) map.set(new Date((t + off) * 1000).toISOString().slice(0, 10), +(+c).toFixed(2)); });
-      const today = indiaDay(), rows = [...map].filter(r => r[0] <= today).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      const today = indiaDay(), done = afterClose(), rows = [...map].filter(r => (done ? r[0] <= today : r[0] < today)).sort((a, b) => (a[0] < b[0] ? -1 : 1));
       if (rows.length >= 100) return rows;
     } catch (e) {}
   }
   return null;
 }
-async function importPrices(db) {
+async function importPrices(db, ctr) {
   const out = [];
   const stocks = (await db.collection('stocks').get()).docs;
   for (const st of stocks) {
     const m = st.data() || {}, id = st.id;
     const have = Object.fromEntries((await db.collection('stocks/' + id + '/series').get()).docs.map(x => [x.id, x.data()]));
-    const fresh = k => have[k] && have[k].at === indiaDay() && (have[k].rows || []).length > 200; // refreshed once each weekday, for exact closes
+    const fresh = k => have[k] && have[k].at === indiaDay() && have[k].closed === true && (have[k].rows || []).length > 200; // refreshed once each weekday after the close, for exact closes
     const jobs = [['stock', String(m.symbol || m.ticker || '').toUpperCase() + '.NS'], ['index', INDEX_SYM[String(m.index || 'Nifty 50').toLowerCase()] || '^NSEI']];
     for (const [k, sym] of jobs) {
       if (fresh(k) || sym === '.NS') continue;
-      const rows = await yahooRows(sym);
+      const rows = await yahooRows(sym, ctr);
       if (!rows) { out.push(`price history for ${sym} not available today`); continue; }
-      await db.doc(`stocks/${id}/series/${k}`).set({ id: k, rows, from: rows[0][0], to: rows[rows.length - 1][0], n: rows.length, at: indiaDay(), src: 'yahoo' });
+      // 'closed' = fetched after today's close, so a missing row for today means the market was shut (holiday)
+      await db.doc(`stocks/${id}/series/${k}`).set({ id: k, rows, from: rows[0][0], to: rows[rows.length - 1][0], n: rows.length, at: indiaDay(), closed: afterClose(), src: 'yahoo' });
       out.push(`${rows.length} days of ${k === 'stock' ? m.name || id : sym} prices`);
     }
   }
@@ -387,7 +412,7 @@ function buildMaster(rep, ctx) {
     L.push('PRICE TODAY');
     if (s.close && s.close.date === rep.day) {
       const p = s.close.prev, ch = p && p.close ? (s.close.close / p.close - 1) * 100 : null, ich = p && p.idx && s.close.idx ? (s.close.idx / p.idx - 1) * 100 : null;
-      L.push(`- ${s.name} closed at Rs ${s.close.close}${ch != null ? ` (${sgn(ch)})` : ''}${ich != null ? `; Nifty 50 ${sgn(ich)}` : ''}.`);
+      L.push(`- ${s.name} closed at Rs ${s.close.close}${ch != null ? ` (${sgn(ch)})` : ''}${ich != null ? `; ${s.index || 'Nifty 50'} ${sgn(ich)}` : ''}.`);
     } else L.push(`- No closing price for today yet${s.close ? ` (last: Rs ${s.close.close} on ${fmtDay(s.close.date)})` : ''}. On market holidays this is normal.`);
     L.push('');
     // 3. what the cloud did
@@ -397,7 +422,7 @@ function buildMaster(rep, ctx) {
     if (dg.pre) L.push(`- 8:41 am before the open: ${dg.pre.ok ? 'done' : 'stopped: ' + (dg.pre.error || 'unknown')}${dg.pre.ok ? ` - ${dg.pre.news} news item${dg.pre.news === 1 ? '' : 's'}, ${dg.pre.trades} paper trade${dg.pre.trades === 1 ? '' : 's'} (${dg.pre.fair} counted)${dg.pre.studied && dg.pre.studied.length ? ', studied: ' + dg.pre.studied.join('; ') : ''}` : ''}${dg.pre.minutes ? ` (${dg.pre.minutes} min)` : ''}.`);
     else L.push('- 8:41 am before the open: did not run today.');
     const did = (rep.steps || []).map(([n, r]) => stepName[n] ? stepName[n] + (typeof r === 'number' ? ` (${r})` : '') : null).filter(Boolean);
-    L.push(`- 4:04 pm after the close: done${rep.minutes ? ` in ${rep.minutes} min` : ''}. ${rep.prices && rep.prices.length ? 'Price history: ' + rep.prices.join('; ') + '. ' : ''}${did.length ? 'Also: ' + [...new Set(did)].join(', ') + '. ' : ''}${s.studied && s.studied.length ? 'Studied: ' + s.studied.join('; ') + '.' : ''}`);
+    L.push(`- ${rep.catchup ? '11:47 pm (catch-up for the missed 4:04 pm run)' : '4:04 pm after the close'}: done${rep.minutes ? ` in ${rep.minutes} min` : ''}. ${rep.prices && rep.prices.length ? 'Price history: ' + rep.prices.join('; ') + '. ' : ''}${did.length ? 'Also: ' + [...new Set(did)].join(', ') + '. ' : ''}${s.studied && s.studied.length ? 'Studied: ' + s.studied.join('; ') + '.' : ''}`);
     if (rep.calls) L.push(`- Claude API today: ${(rep.calls.run || 0) + (dg.pre && dg.pre.calls ? dg.pre.calls.run || 0 : 0)} calls, ${rep.calls.searches || 0} web searches in this run; ${rep.calls.month} calls this month (limit ${rep.calls.cap}).`);
     L.push('');
     // 4. news and trades (both runs)
@@ -481,13 +506,14 @@ async function sendEmail(env, subject, text, attachments) {
   } catch (e) { return { sent: false, why: 'could not reach the email service' }; }
 }
 
-// Claude API credit: an email the first time it runs out (and once a day while it stays out), and one when it works again.
 // Claude API credit status, shown at the top of the daily master email ('out' when it has run out, 'back' the day it works again).
 async function creditCheck(env, billing, okCalls) {
-  const out = (await cfg(env, 'credit_out')) === '1';
+  const out = (await cfg(env, 'credit_out')) === '1', day = indiaDay();
   if (billing) { await setCfg(env, 'credit_out', '1'); return 'out'; }
-  if (out && okCalls > 0) { await setCfg(env, 'credit_out', '0'); return 'back'; }
-  return out ? 'out' : 'ok';
+  if (out && okCalls > 0) { await setCfg(env, 'credit_out', '0'); await setCfg(env, 'credit_back', day); return 'back'; }
+  if (out) return 'out';
+  // credit may have come back in the 8:41 am run: the day's email still says so
+  return (await cfg(env, 'credit_back')) === day ? 'back' : 'ok';
 }
 // What the cloud did today: the 8:41 am run, this run, and last night's backup (for the daily email).
 async function dayDigest(env, at) {
@@ -524,46 +550,74 @@ async function sendMaster(env, rep, origin) {
   return email;
 }
 
+// The run report is kept in the runs table: keep it valid JSON and well under D1's 2 MB row limit.
+function reportText(rep) {
+  let t = JSON.stringify(rep);
+  if (t.length > 800000 && rep) { const r = { ...rep }; delete r.email; delete r.log; t = JSON.stringify(r); }
+  if (t.length > 800000) t = JSON.stringify({ mode: rep && rep.mode, error: rep && rep.error, truncated: true });
+  return t;
+}
+const LOCK_MIN = 25; // a run can take 10 minutes plus one slow AI answer; a stale lock older than this is ignored
+async function lockState(env) { const v = (await cfg(env, 'lock')) || ''; const [t, owner] = v.split('|'); return { busy: !!t && Date.now() - Date.parse(t) < LOCK_MIN * 60e3, owner: owner || '' }; }
+
 // One automatic run: load all data, let the app do the work, save, then (after the close) send the daily master email.
-async function autoRun(env, mode, origin) {
+// job.token: the Durable Object job this run belongs to (a retry of the same job may take over its own lock).
+async function autoRun(env, mode, origin, job = {}) {
   await setup(env);
-  const lock = await cfg(env, 'lock');
-  if (lock && Date.now() - Date.parse(lock) < 14 * 60e3) return { skipped: 'another run is still going' };
-  await setCfg(env, 'lock', new Date().toISOString());
+  const token = job.token || ('t' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+  const lk = await lockState(env);
+  if (lk.busy && lk.owner !== token) return { skipped: 'another run is still going' };
+  await setCfg(env, 'lock', new Date().toISOString() + '|' + token);
   const at = new Date().toISOString(); let rep = null, ok = 0, email = null;
   try {
     if (!env.ANTHROPIC_API_KEY) throw new Error('The ANTHROPIC_API_KEY secret is missing in Cloudflare.');
     const db = await d1Db(env);
     const month = indiaDay().slice(0, 7), used = +(await cfg(env, 'calls:' + month) || 0), cap = +(await cfg(env, 'max_calls_month') || 1200);
     let calls = 0, okCalls = 0, billing = null;
-    const tok = { input: 0, output: 0, searches: 0 };
+    const tok = { input: 0, output: 0, searches: 0 }, ctr = { n: 0 };
+    const stop = (m, code) => { const e = new Error(m); e.code = code; return e; };
     const sample = async (prompt, opts = {}) => {
+      // once the credit has run out, the rest of the run does not keep calling (and failing)
+      if (billing) throw stop(billing, 'billing');
+      if (ctr.n >= AI_FETCH_LIMIT) throw stop(`This run reached its limit of ${AI_FETCH_LIMIT} requests to Claude; the rest waits for the next run.`, 'budget');
       calls++;
       const messages = toMessages(prompt);
-      const out = await askClaude(env, messages, !!opts.webSearch);
-      if (out.error) { if (out.code === 'billing') billing = out.error; const e = new Error(out.error); e.code = out.code; throw e; }
+      let out = await askClaude(env, messages, !!opts.webSearch, ctr);
+      // Claude busy for a moment: wait and ask once more
+      if (out.error && [429, 500, 502, 503, 529].includes(out.status) && ctr.n < AI_FETCH_LIMIT) { await new Promise(z => setTimeout(z, env.RETRY_MS ?? 20000)); out = await askClaude(env, messages, !!opts.webSearch, ctr); }
+      if (out.error) { if (out.code === 'billing') billing = out.error; throw stop(out.error, out.code); }
       okCalls++; if (out.usage) { tok.input += out.usage.input; tok.output += out.usage.output; tok.searches += out.usage.searches; }
       return out;
     };
     let prices = [];
-    if (mode === 'close') { try { prices = await importPrices(db); } catch (e) { prices = ['price history import failed']; } }
-    try { rep = await runApp({ db, sample, mode, flags: { lowBudget: used >= cap } }); }
+    if (mode === 'close') { try { prices = await importPrices(db, ctr); } catch (e) { prices = ['price history import failed']; } }
+    const callsLeft = () => (billing ? 0 : Math.max(0, AI_FETCH_LIMIT - ctr.n));
+    try { rep = await runApp({ db, sample, mode, flags: { lowBudget: used >= cap, callsLeft, minutes: job.minutes || 0 } }); }
     finally { try { await setCfg(env, 'calls:' + month, used + calls); } catch (e) {} }
-    rep.prices = prices; rep.calls = { run: calls, ok: okCalls, month: used + calls, cap, ...tok }; rep.minutes = +((Date.now() - Date.parse(at)) / 60000).toFixed(1);
+    rep.prices = prices; rep.calls = { run: calls, ok: okCalls, month: used + calls, cap, requests: ctr.n, ...tok }; rep.minutes = +((Date.now() - Date.parse(at)) / 60000).toFixed(1);
+    if (job.catchup) rep.catchup = true;
     rep.saved = await db.commit();
     ok = 1;
     rep.credit = await creditCheck(env, billing, okCalls);
-    if (mode === 'close') email = await sendMaster(env, rep, origin);
+    if (mode === 'close') {
+      try { email = await sendMaster(env, rep, origin); }
+      catch (e) {
+        // the work is saved; if the full report cannot be built, still send a short one
+        const why = String((e && e.message) || e).slice(0, 200);
+        (rep.errors = rep.errors || []).push('daily email: ' + why);
+        try { email = await sendEmail(env, `Deep Study daily report - ${fmtDay(indiaDay())}`, `Today's run finished and your data is saved, but the full report could not be built (${why}). Open the app for the details: Setup, Automatic runs.\n\nPaper trades only, not investment advice.`); await setCfg(env, 'master_day', indiaDay()); } catch (_) {}
+      }
+    }
   } catch (e) {
     rep = Object.assign(rep || {}, { mode, error: String((e && e.message) || e) });
   } finally {
-    await env.DB.prepare('INSERT INTO runs (at, mode, ok, email, report) VALUES (?, ?, ?, ?, ?)').bind(at, mode, ok, JSON.stringify(email), JSON.stringify(rep).slice(0, 900000)).run();
+    await env.DB.prepare('INSERT INTO runs (at, mode, ok, email, report) VALUES (?, ?, ?, ?, ?)').bind(at, mode, ok, JSON.stringify(email), reportText(rep)).run();
     await env.DB.prepare('DELETE FROM config WHERE k = ?').bind('lock').run();
   }
   return { ok: !!ok, email, report: rep };
 }
 
-// 11:47 pm: save the day's backup, then check that today's automatic runs finished; if not, say so by email.
+// 11:47 pm: save the day's backup, then check that today's automatic runs finished; if not, start a catch-up run or send a short email.
 async function nightly(env) {
   const at = new Date().toISOString(), log = { history: null, full: false, catchup: null, storage: null };
   try { log.history = await recordHistory(env); } catch (e) { log.history = { error: String(e && e.message || e) }; }
@@ -586,51 +640,69 @@ async function nightlyChecks(env, log) {
     const r = await env.DB.prepare('SELECT mode, ok FROM runs WHERE at >= ?').bind(from).all();
     const done = new Set((r.results || []).filter(x => x.ok).map(x => x.mode));
     const missing = ['pre', 'close'].filter(m => !done.has(m));
-    // self-healing: if the after-close run did not finish today, run it now (its trades count as late, but prices, scoring and learning catch up)
+    // self-healing: if the after-close run did not finish today, start it again as its own job (its own 15 minutes),
+    // so prices, scoring and learning catch up (its trades count as late). That job sends the day's email.
     if (missing.includes('close') && (await cfg(env, 'catchup')) !== day) {
       await setCfg(env, 'catchup', day);
-      const r2 = await autoRun(env, 'close'); log.catchup = !!(r2 && r2.ok);
-      if (r2 && r2.ok) { missing.splice(missing.indexOf('close'), 1); try { await recordHistory(env); } catch (e) {} }
+      const r2 = await startJob(env, 'catchup', (await cfg(env, 'app_url')) || '');
+      log.catchup = r2 && r2.started ? 'started' : !!(r2 && r2.ok);
+      if (r2 && r2.started) return;
     }
-    // exactly one master email per weekday: if the after-close run never sent it, send a short one now
-    if ((await cfg(env, 'master_day')) === day) return;
-    const last = await env.DB.prepare("SELECT report FROM runs WHERE mode = 'close' AND at >= ? ORDER BY id DESC LIMIT 1").bind(from).first();
-    let closeError = null; try { closeError = last ? (JSON.parse(last.report) || {}).error : 'it did not start'; } catch (e) {}
-    const m = buildFallback({ digest: await dayDigest(env, new Date().toISOString()), closeError, credit: (await cfg(env, 'credit_out')) === '1' ? 'out' : 'ok', days: (await backupDays(env)).length, appUrl: await cfg(env, 'app_url') });
-    await sendEmail(env, m.subject, m.text);
-    await setCfg(env, 'master_day', day);
+    await fallbackEmail(env);
   } catch (e) {}
+}
+// exactly one master email per weekday: if the after-close run never sent it, send a short one
+async function fallbackEmail(env) {
+  const day = indiaDay(), from = new Date(Date.parse(day + 'T00:00:00+05:30')).toISOString();
+  if ((await cfg(env, 'master_day')) === day) return;
+  const last = await env.DB.prepare("SELECT report FROM runs WHERE mode = 'close' AND at >= ? ORDER BY id DESC LIMIT 1").bind(from).first();
+  let closeError = null; try { closeError = last ? (JSON.parse(last.report) || {}).error : 'it did not start'; } catch (e) {}
+  const m = buildFallback({ digest: await dayDigest(env, new Date().toISOString()), closeError, credit: (await cfg(env, 'credit_out')) === '1' ? 'out' : 'ok', days: (await backupDays(env)).length, appUrl: await cfg(env, 'app_url') });
+  await sendEmail(env, m.subject, m.text);
+  await setCfg(env, 'master_day', day);
+}
+// 11:47 pm catch-up for a missed after-close run: a shorter time budget so it ends before midnight, then today's history again.
+async function catchupRun(env, origin, job = {}) {
+  const r = await autoRun(env, 'close', origin, { ...job, catchup: true, minutes: 7 });
+  try { await recordHistory(env); } catch (e) {}
+  try { await fallbackEmail(env); } catch (e) {}
+  return r;
 }
 
 // The automatic runs happen inside a Durable Object, which gets 30 seconds of computing per run even on the free plan
 // (a plain scheduled Worker gets only 10 ms there). Each run is started with an alarm, so Cloudflare retries it if it crashes.
-async function jobFor(env, mode, origin) { return mode === 'nightly' ? nightly(env) : autoRun(env, mode, origin); }
+async function jobFor(env, mode, origin, job) { return mode === 'nightly' ? nightly(env) : mode === 'catchup' ? catchupRun(env, origin, job) : autoRun(env, mode, origin, job); }
+const MODES = ['pre', 'close', 'nightly', 'catchup'];
 export class Runner {
   constructor(ctx, env) { this.ctx = ctx; this.env = env; }
   async fetch(request) {
-    const url = new URL(request.url), mode = url.searchParams.get('mode') || 'close', origin = url.searchParams.get('origin') || '';
+    const url = new URL(request.url), q = url.searchParams.get('mode'), mode = MODES.includes(q) ? q : 'close', origin = url.searchParams.get('origin') || '';
     if (url.pathname === '/start') {
-      await this.ctx.storage.put('job', { mode, origin, at: Date.now() });
+      await this.ctx.storage.put('job', { mode, origin, at: Date.now(), tries: 0, token: 'j' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6) });
       await this.ctx.storage.setAlarm(Date.now() + 200);
       return new Response('started');
     }
-    if (url.pathname === '/run') return new Response(JSON.stringify(await jobFor(this.env, mode, origin)), { headers: { 'content-type': 'application/json' } });
+    if (url.pathname === '/run') return new Response(JSON.stringify(await jobFor(this.env, mode, origin, {})), { headers: { 'content-type': 'application/json' } });
     if (url.pathname.startsWith('/api/backups')) { try { return await handleBackups(request, this.env, url); } catch (e) { return json({ error: 'Storage error: ' + String(e && e.message || e).slice(0, 200) }, 500); } }
     return new Response('not found', { status: 404 });
   }
+  // The job stays stored until it has run. If Cloudflare stops the object in the middle (an update, a crash), it runs the
+  // alarm again and the same job tries once more, taking over its own lock. Never more than 2 tries, never hours late.
   async alarm() {
     const job = await this.ctx.storage.get('job');
     if (!job) return;
-    await this.ctx.storage.delete('job');
-    if (Date.now() - job.at > 6 * 3600e3) return; // stale: never run an old job hours late
-    await jobFor(this.env, job.mode, job.origin);
+    if (Date.now() - job.at > 6 * 3600e3 || (job.tries || 0) >= 2) { await this.ctx.storage.delete('job'); return; }
+    job.tries = (job.tries || 0) + 1;
+    await this.ctx.storage.put('job', job);
+    try { await jobFor(this.env, job.mode, job.origin, job); }
+    finally { await this.ctx.storage.delete('job'); }
   }
 }
 function runner(env, name) { return env.RUNNER ? env.RUNNER.get(env.RUNNER.idFromName(name)) : null; }
-async function startJob(env, mode, origin = '') {
-  const stub = runner(env, mode);
+async function startJob(env, mode, origin = '', name) {
+  const stub = runner(env, name || mode);
   if (stub) { await stub.fetch(`https://runner/start?mode=${mode}&origin=${encodeURIComponent(origin)}`); return { started: true }; }
-  return jobFor(env, mode, origin);
+  return jobFor(env, mode, origin, {});
 }
 
 async function handleAi(request, env) {
@@ -653,6 +725,8 @@ async function handleAi(request, env) {
     let out;
     try { out = await askClaude(env, messages, wantWeb); }
     catch (e) { out = { error: 'Could not reach the Claude API.', code: 'network' }; }
+    // calls made from the app count toward the month's total too (shown in the daily email)
+    if (env.DB) { try { await setup(env); await env.DB.prepare("INSERT INTO config (k, v) VALUES (?1, '1') ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT)").bind('calls:' + indiaDay().slice(0, 7)).run(); } catch (e) {} }
     clearInterval(beat);
     await w.write(enc.encode(JSON.stringify(out))).catch(() => {});
     await w.close().catch(() => {});
@@ -663,7 +737,7 @@ async function handleAi(request, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/api/status') return json({ ok: true, ai: !!env.ANTHROPIC_API_KEY && !!env.APP_PASSWORD, web: true, key: !!env.ANTHROPIC_API_KEY, password: !!env.APP_PASSWORD, store: !!env.DB, auto: !!env.ANTHROPIC_API_KEY && !!env.DB, runner: !!env.RUNNER, archive: !!env.ARCHIVE });
+    if (url.pathname === '/api/status') { const v = env.CF_VERSION_METADATA; return json({ ok: true, ai: !!env.ANTHROPIC_API_KEY && !!env.APP_PASSWORD, web: true, key: !!env.ANTHROPIC_API_KEY, password: !!env.APP_PASSWORD, store: !!env.DB, auto: !!env.ANTHROPIC_API_KEY && !!env.DB, runner: !!env.RUNNER, archive: !!env.ARCHIVE, version: v ? { id: String(v.id || '').slice(0, 8), at: v.timestamp || '' } : null }); }
     if (url.pathname === '/api/ai' && request.method === 'POST') return handleAi(request, env);
     if (url.pathname === '/api/db' || url.pathname.startsWith('/api/backups')) {
       if (!env.DB) return json({ error: 'Cloud storage (D1 binding DB) is not set up.', code: 'no_store' }, 503);
@@ -681,15 +755,20 @@ export default {
     }
     if (url.pathname === '/api/run' || url.pathname === '/api/runs') {
       if (!env.DB) return json({ error: 'Cloud storage (D1 binding DB) is not set up.', code: 'no_store' }, 503);
+      if (!env.APP_PASSWORD) return json({ error: 'The APP_PASSWORD secret is not set in Cloudflare.', code: 'no_password' }, 503);
       if (!authed(request, env)) return json({ error: 'Wrong or missing app password.', code: 'bad_password' }, 401);
       await setup(env);
       if (url.pathname === '/api/runs') {
         const r = await env.DB.prepare('SELECT id, at, mode, ok, email, report FROM runs ORDER BY id DESC LIMIT 15').all();
-        return json({ runs: (r.results || []).map(x => { let rp = null, em = null; try { rp = JSON.parse(x.report); } catch (e) {} try { em = JSON.parse(x.email); } catch (e) {} return { id: x.id, at: x.at, mode: x.mode, ok: !!x.ok, email: em, error: rp && rp.error || null, errors: rp && rp.errors || [], text: rp && rp.email && rp.email.text || '' }; }) });
+        return json({ running: (await lockState(env)).busy, runs: (r.results || []).map(x => { let rp = null, em = null; try { rp = JSON.parse(x.report); } catch (e) {} try { em = JSON.parse(x.email); } catch (e) {} return { id: x.id, at: x.at, mode: x.mode, ok: !!x.ok, email: em, error: rp && rp.error || null, errors: rp && rp.errors || [], catchup: !!(rp && rp.catchup), text: rp && rp.email && rp.email.text || '' }; }) });
       }
       if (request.method !== 'POST') return json({ error: 'Use POST.' }, 405);
       const mode = url.searchParams.get('mode') === 'pre' ? 'pre' : 'close';
+      if ((await lockState(env)).busy) return json({ skipped: 'another run is still going' });
+      // "Run now" starts the job in the background (a run takes minutes; the page checks /api/runs for the result).
+      // ?wait=1 waits for the result instead (used by tests and when there is no Durable Object).
       const stub = runner(env, 'manual-' + mode);
+      if (stub && url.searchParams.get('wait') !== '1') { await startJob(env, mode, url.origin, 'manual-' + mode); return json({ started: true }); }
       if (stub) { const r = await stub.fetch(`https://runner/run?mode=${mode}&origin=${encodeURIComponent(url.origin)}`); return new Response(r.body, { status: r.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } }); }
       return json(await autoRun(env, mode, url.origin));
     }
@@ -700,7 +779,9 @@ export default {
   // 03:11 UTC = 8:41 am India (before the open), 10:34 UTC = 4:04 pm (after the close), 18:17 UTC = 11:47 pm (backup).
   async scheduled(event, env, ctx) {
     if (!env.DB) return;
-    const h = new Date(event.scheduledTime || Date.now()).getUTCHours();
-    ctx.waitUntil(startJob(env, h === 3 ? 'pre' : h === 10 ? 'close' : 'nightly'));
+    // which job: by the cron line itself (a late start could fall in the next hour); the hour is only the fallback
+    const c = String(event.cron || ''), h = new Date(event.scheduledTime || Date.now()).getUTCHours();
+    const mode = c.startsWith('11 3 ') ? 'pre' : c.startsWith('34 10 ') ? 'close' : c.startsWith('17 18 ') ? 'nightly' : h === 3 ? 'pre' : h === 10 ? 'close' : 'nightly';
+    ctx.waitUntil(startJob(env, mode));
   },
 };
