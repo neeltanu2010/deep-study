@@ -7,9 +7,10 @@
     "binding": "ASSETS",
     "run_worker_first": ["/api/*"]
   },
-  // Permanent cloud storage: live data + one backup per day, never deleted.
+  // Permanent cloud storage: DB = live data + every day's changes (kept forever); ARCHIVE = full weekly copies (kept forever).
   "d1_databases": [
-    { "binding": "DB", "database_name": "deep-study-data", "database_id": "bbee1aca-52d5-49af-be51-d25a7ffdbd69" }
+    { "binding": "DB", "database_name": "deep-study-data", "database_id": "bbee1aca-52d5-49af-be51-d25a7ffdbd69" },
+    { "binding": "ARCHIVE", "database_name": "deep-study-archive", "database_id": "c6d1e6f9-177f-4adc-be90-81a1ebfbf9eb" }
   ],
   // The automatic runs execute inside this Durable Object (30 s of computing per run, also on the free plan).
   "durable_objects": { "bindings": [{ "name": "RUNNER", "class_name": "Runner" }] },

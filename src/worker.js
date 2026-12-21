@@ -1,5 +1,6 @@
 // Deep Study Worker: serves the app (static assets), a small /api/ai proxy to Claude,
-// permanent cloud storage in D1 (binding DB): the live data plus one backup per day, never deleted,
+// permanent cloud storage in D1 (binding DB): the live data, plus every day's version of every changed item (kept forever),
+// full weekly copies in a second database (binding ARCHIVE) and a weekly copy by email,
 // and the automatic runs (cron): before the open, after the close (with the daily email), and the nightly backup.
 // Secrets (set in Cloudflare, never in code): ANTHROPIC_API_KEY, APP_PASSWORD, optional RESEND_API_KEY.
 import { runApp } from './headless.js';
@@ -111,7 +112,7 @@ function pack(data, web) {
 /* ---------- permanent storage (D1) ----------
    docs:  the live data, one row per document (same paths as the Claude app's database).
    trash: every document the app deletes is moved here, never thrown away.
-   snaps: one full backup per day (India date), gzip + base64, split into parts. Never deleted. */
+   snaps: the first daily full backups (kept); newer backups use history + the archive database (see below). */
 const SEG = /^[A-Za-z0-9_.:@-]{1,120}$/;
 const MAX_DOC = 1900000;        // characters per document (D1 row limit is about 2 MB)
 const PART = 1500000;           // characters per backup part
@@ -124,6 +125,7 @@ function setup(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS trash (path TEXT NOT NULL, data TEXT NOT NULL, deleted TEXT NOT NULL)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS snaps (day TEXT NOT NULL, part INTEGER NOT NULL, parts INTEGER NOT NULL, size INTEGER NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (day, part))'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS history (path TEXT NOT NULL, day TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, PRIMARY KEY (path, day))'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, mode TEXT NOT NULL, ok INTEGER NOT NULL, email TEXT, report TEXT)'),
   ]).catch(e => { READY.delete(env.DB); throw e; }); READY.set(env.DB, ready); }
   return ready;
@@ -131,6 +133,7 @@ function setup(env) {
 const segs = p => (typeof p === 'string' ? p.split('/') : []);
 const validPath = (p, odd) => { const a = segs(p); return a.length >= 1 && a.length <= 5 && a[0] === 'stocks' && a.every(x => SEG.test(x)) && (a.length % 2 === 1) === odd; };
 const indiaDay = (d = new Date()) => new Date(d.getTime() + 5.5 * 3600e3).toISOString().slice(0, 10);
+const daysBetweenISO = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 864e5);
 const authed = (request, env) => !!env.APP_PASSWORD && request.headers.get('x-app-key') === env.APP_PASSWORD;
 
 async function handleDb(request, env) {
@@ -161,12 +164,12 @@ async function handleDb(request, env) {
 }
 
 // The whole app's data in the same backup format the app uses ({app, v, at, stocks}).
-async function buildBackup(env) {
-  const r = await env.DB.prepare('SELECT path, data FROM docs').all();
+// Turn stored documents into the app's backup format ({app, v, at, stocks}).
+function fromRows(rows, at) {
   const stocks = {};
   const get = id => (stocks[id] = stocks[id] || { main: null, events: [], news: [], snaps: [], notes: [], trades: [], quotes: [], series: {} });
-  for (const row of r.results || []) {
-    const a = row.path.split('/'), d = JSON.parse(row.data);
+  for (const row of rows) {
+    const a = row.path.split('/'), d = row.obj || JSON.parse(row.data);
     if (a.length === 2) get(a[1]).main = { ...d, id: a[1] };
     else if (a.length === 4) {
       const s = get(a[1]);
@@ -175,8 +178,9 @@ async function buildBackup(env) {
     }
   }
   for (const id of Object.keys(stocks)) if (!stocks[id].main) delete stocks[id];
-  return { app: 'deep-study', v: 1, at: new Date().toISOString(), stocks };
+  return { app: 'deep-study', v: 1, at: at || new Date().toISOString(), stocks };
 }
+async function buildBackup(env) { return fromRows((await env.DB.prepare('SELECT path, data FROM docs').all()).results || []); }
 
 async function gzipB64(txt) {
   const buf = new Uint8Array(await new Response(new Blob([txt]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
@@ -189,32 +193,87 @@ async function gunzipB64(b64) {
   return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
 }
 
-// Saves today's backup (replacing only today's, if one was already taken today). Older days are never touched.
-async function snapshot(env) {
+/* ---------- backups that last for years ----------
+   history (live database): the end-of-day version of every item that changed that day, compressed. Never deleted,
+     so the data as it was on ANY past day can be rebuilt.
+   full (archive database): a complete compressed copy every week. Never deleted.
+   email: a complete copy is attached to the Saturday summary, so a copy also lives outside Cloudflare.
+   This grows by roughly 100-150 MB a year at most, well inside the free 500 MB per database for 3+ years. */
+const archiveDb = env => env.ARCHIVE || env.DB;
+const READY_A = new WeakMap();
+function setupArchive(env) {
+  const db = archiveDb(env); let p = READY_A.get(db);
+  if (!p) { p = db.batch([db.prepare('CREATE TABLE IF NOT EXISTS full (day TEXT NOT NULL, part INTEGER NOT NULL, parts INTEGER NOT NULL, size INTEGER NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (day, part))')]).catch(e => { READY_A.delete(db); throw e; }); READY_A.set(db, p); }
+  return p;
+}
+async function recordHistory(env) {
   await setup(env);
+  const t0 = new Date().toISOString(), last = (await cfg(env, 'hist_at')) || '', day = indiaDay();
+  const rows = (await env.DB.prepare('SELECT path, data FROM docs WHERE at > ?').bind(last).all()).results || [];
+  const dels = (await env.DB.prepare('SELECT DISTINCT path FROM trash WHERE deleted > ?').bind(last).all()).results || [];
+  const live = new Set(rows.map(r => r.path)), still = new Set(((await env.DB.prepare('SELECT path FROM docs').all()).results || []).map(r => r.path));
+  const st = [];
+  for (const d of dels) if (!live.has(d.path) && !still.has(d.path)) st.push(env.DB.prepare("INSERT OR REPLACE INTO history (path, day, deleted, data) VALUES (?, ?, 1, '')").bind(d.path, day));
+  for (const r of rows) st.push(env.DB.prepare('INSERT OR REPLACE INTO history (path, day, deleted, data) VALUES (?, ?, 0, ?)').bind(r.path, day, await gzipB64(r.data)));
+  for (let i = 0; i < st.length; i += 40) await env.DB.batch(st.slice(i, i + 40));
+  await setCfg(env, 'hist_at', t0);
+  return { changed: rows.length, deleted: st.length - rows.length };
+}
+async function fullBackup(env) {
+  await setup(env); await setupArchive(env);
   const o = await buildBackup(env);
   if (!Object.keys(o.stocks).length) return { skipped: 'no data yet' };
-  const txt = JSON.stringify(o), z = await gzipB64(txt), day = indiaDay(), at = o.at;
+  const A = archiveDb(env), txt = JSON.stringify(o), z = await gzipB64(txt), day = indiaDay();
   const parts = []; for (let i = 0; i < z.length; i += PART) parts.push(z.slice(i, i + PART));
-  await env.DB.batch([
-    env.DB.prepare('DELETE FROM snaps WHERE day = ?').bind(day),
-    ...parts.map((p, i) => env.DB.prepare('INSERT INTO snaps (day, part, parts, size, at, data) VALUES (?, ?, ?, ?, ?, ?)').bind(day, i, parts.length, txt.length, at, p)),
-  ]);
-  return { day, size: txt.length, parts: parts.length };
+  await A.batch([A.prepare('DELETE FROM full WHERE day = ?').bind(day), ...parts.map((p, i) => A.prepare('INSERT INTO full (day, part, parts, size, at, data) VALUES (?, ?, ?, ?, ?, ?)').bind(day, i, parts.length, txt.length, o.at, p))]);
+  return { day, size: txt.length, parts: parts.length, gz: z };
 }
+// "Back up now" and the first backup: today's history plus a full copy.
+async function snapshot(env) {
+  const h = await recordHistory(env), f = await fullBackup(env);
+  if (f.skipped) return f;
+  return { day: f.day, size: f.size, parts: f.parts, changed: h.changed };
+}
+async function backupDays(env) {
+  await setup(env); await setupArchive(env);
+  const h = (await env.DB.prepare('SELECT day, COUNT(*) AS n FROM history GROUP BY day').all()).results || [];
+  const f = (await archiveDb(env).prepare('SELECT day, size, at FROM full WHERE part = 0').all()).results || [];
+  let o = []; try { o = (await env.DB.prepare('SELECT day, size, at FROM snaps WHERE part = 0').all()).results || []; } catch (e) {}
+  const m = new Map();
+  for (const x of [...o, ...f]) m.set(x.day, { day: x.day, size: x.size, at: x.at, full: true });
+  for (const x of h) m.set(x.day, Object.assign(m.get(x.day) || { day: x.day }, { changed: x.n }));
+  return [...m.values()].sort((a, b) => (a.day < b.day ? 1 : -1));
+}
+// The data as it was at the end of a given day.
+async function backupFor(env, day) {
+  await setup(env); await setupArchive(env);
+  const r = (await env.DB.prepare('SELECT h.path AS path, h.deleted AS deleted, h.data AS data FROM history h JOIN (SELECT path, MAX(day) AS d FROM history WHERE day <= ?1 GROUP BY path) x ON h.path = x.path AND h.day = x.d').bind(day).all()).results || [];
+  if (r.length) {
+    const rows = [];
+    for (const x of r) if (!x.deleted) rows.push({ path: x.path, obj: JSON.parse(await gunzipB64(x.data)) });
+    const o = fromRows(rows, day + 'T23:59:59+05:30');
+    if (Object.keys(o.stocks).length) return JSON.stringify(o);
+  }
+  for (const [db, t] of [[archiveDb(env), 'full'], [env.DB, 'snaps']]) {
+    try {
+      const d = await db.prepare(`SELECT day FROM ${t} WHERE day <= ? AND part = 0 ORDER BY day DESC LIMIT 1`).bind(day).first();
+      if (!d) continue;
+      const parts = (await db.prepare(`SELECT data FROM ${t} WHERE day = ? ORDER BY part`).bind(d.day).all()).results || [];
+      if (parts.length) return gunzipB64(parts.map(x => x.data).join(''));
+    } catch (e) {}
+  }
+  return null;
+}
+async function dbSize(db) { try { const r = await db.prepare('SELECT 1').all(); return (r.meta && r.meta.size_after) || null; } catch (e) { return null; } }
 
 async function handleBackups(request, env, url) {
   await setup(env);
   const rest = url.pathname.slice('/api/backups'.length).replace(/^\//, '');
   if (rest === 'now' && request.method === 'POST') return json(await snapshot(env));
-  if (!rest) {
-    const r = await env.DB.prepare('SELECT day, size, at FROM snaps WHERE part = 0 ORDER BY day DESC').all();
-    return json({ days: r.results || [] });
-  }
+  if (!rest) return json({ days: await backupDays(env) });
   if (/^\d{4}-\d{2}-\d{2}$/.test(rest)) {
-    const r = await env.DB.prepare('SELECT data FROM snaps WHERE day = ? ORDER BY part').bind(rest).all();
-    if (!r.results || !r.results.length) return json({ error: 'No backup for that day.' }, 404);
-    const txt = await gunzipB64(r.results.map(x => x.data).join(''));
+    const txt = await backupFor(env, rest);
+    if (!txt) return json({ error: 'No backup for that day.' }, 404);
     return new Response(txt, { headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'content-disposition': 'attachment; filename="deep-study-backup-' + rest + '.json"' } });
   }
   return json({ error: 'Not found.' }, 404);
@@ -371,7 +430,7 @@ function buildReport(rep, snapDays, appUrl) {
   }
   if (rep.calls) L.push(`Claude API calls: ${rep.calls.run} in this run, ${rep.calls.month} this month (limit ${rep.calls.cap}; above it the app skips extra research but keeps trading and learning).`);
   L.push('BACKUP');
-  L.push(`- All data is saved in Cloudflare cloud storage. ${snapDays} daily backup${snapDays === 1 ? '' : 's'} kept so far (never deleted); tonight's is taken at 11:47 pm.`);
+  L.push(`- All data is saved in Cloudflare cloud storage. ${snapDays} day${snapDays === 1 ? '' : 's'} can be restored so far. Every night at 11:47 pm it keeps that day's version of everything that changed (never deleted), a full copy goes to a separate archive every week, and a full copy is attached to the Saturday email.`);
   L.push('');
   L.push('Paper trades only, not investment advice.');
   if (appUrl) L.push('Open Deep Study: ' + appUrl);
@@ -379,13 +438,13 @@ function buildReport(rep, snapDays, appUrl) {
   return { subject, text: L.join('\n') };
 }
 
-async function sendEmail(env, subject, text) {
+async function sendEmail(env, subject, text, attachments) {
   const key = env.RESEND_API_KEY || await cfg(env, 'resend_key');
   const to = env.MAIL_TO || await cfg(env, 'mail_to');
   const from = env.MAIL_FROM || await cfg(env, 'mail_from');
   if (!key || !to || !from) return { sent: false, why: 'email is not set up yet' };
   try {
-    const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key }, body: JSON.stringify({ from, to: [to], subject, text }) });
+    const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key }, body: JSON.stringify({ from, to: [to], subject, text, ...(attachments ? { attachments } : {}) }) });
     const d = await r.json().catch(() => ({}));
     return r.ok ? { sent: true, id: d.id || '' } : { sent: false, why: (d && d.message) || ('email error ' + r.status) };
   } catch (e) { return { sent: false, why: 'could not reach the email service' }; }
@@ -419,7 +478,7 @@ async function autoRun(env, mode, origin) {
     ok = 1;
     const opened = rep.stocks.reduce((n, s) => n + s.opened.length, 0);
     if (mode === 'close' || opened) {
-      const days = (await env.DB.prepare('SELECT COUNT(DISTINCT day) AS n FROM snaps').first() || {}).n || 0;
+      const days = (await backupDays(env)).length;
       const appUrl = (await cfg(env, 'app_url')) || origin || '';
       const m = buildReport(rep, days, appUrl);
       email = await sendEmail(env, m.subject, m.text);
@@ -437,7 +496,12 @@ async function autoRun(env, mode, origin) {
 
 // 11:47 pm: save the day's backup, then check that today's automatic runs finished; if not, say so by email.
 async function nightly(env) {
-  try { await snapshot(env); } catch (e) {}
+  try { await recordHistory(env); } catch (e) {}
+  try {
+    await setupArchive(env);
+    const lastFull = await archiveDb(env).prepare('SELECT MAX(day) AS d FROM full').first();
+    if (!lastFull || !lastFull.d || daysBetweenISO(lastFull.d, indiaDay()) >= 7) await fullBackup(env);
+  } catch (e) {}
   try {
     await setup(env);
     const day = indiaDay(), wd = new Date(day + 'T12:00:00Z').getUTCDay();
@@ -451,7 +515,7 @@ async function nightly(env) {
     if (missing.includes('close') && (await cfg(env, 'catchup')) !== day) {
       await setCfg(env, 'catchup', day);
       const r2 = await autoRun(env, 'close');
-      if (r2 && r2.ok) { missing.splice(missing.indexOf('close'), 1); try { await snapshot(env); } catch (e) {} }
+      if (r2 && r2.ok) { missing.splice(missing.indexOf('close'), 1); try { await recordHistory(env); } catch (e) {} }
     }
     if (!missing.length || (await cfg(env, 'warned')) === day) return;
     await setCfg(env, 'warned', day);
@@ -467,7 +531,9 @@ async function weeklyEmail(env) {
   const from = new Date(Date.parse(day + 'T00:00:00+05:30') - 7 * 864e5).toISOString();
   const runs = (await env.DB.prepare('SELECT mode, ok FROM runs WHERE at >= ?').bind(from).all()).results || [];
   const stocks = (await env.DB.prepare("SELECT path, data FROM docs WHERE parent = 'stocks'").all()).results || [];
-  const snaps = (await env.DB.prepare('SELECT COUNT(DISTINCT day) AS n FROM snaps').first() || {}).n || 0;
+  const days = (await backupDays(env)).length;
+  let att = null; try { const f = await fullBackup(env); if (f.gz && f.gz.length < 9e6) att = [{ filename: `deep-study-backup-${day}.json.gz`, content: f.gz }]; } catch (e) {}
+  const mb = b => (b == null ? '?' : (b / 1048576).toFixed(1)); const s1 = await dbSize(env.DB), s2 = env.ARCHIVE ? await dbSize(env.ARCHIVE) : null;
   const month = day.slice(0, 7), calls = +(await cfg(env, 'calls:' + month) || 0);
   const L = [`WEEK ENDING ${fmtDay(day).toUpperCase()}`, ''];
   for (const st of stocks) {
@@ -483,10 +549,12 @@ async function weeklyEmail(env) {
     L.push('');
   }
   const ok = runs.filter(r => r.ok).length;
-  L.push(`HEALTH: ${ok} of ${runs.length} automatic runs finished this week. ${snaps} daily backups kept. ${calls} Claude API calls this month.`);
+  L.push(`HEALTH: ${ok} of ${runs.length} automatic runs finished this week. ${calls} Claude API calls this month.`);
+  L.push(`BACKUPS: ${days} days can be restored (every day's changes are kept forever, plus a full copy each week). Storage used: live ${mb(s1)} MB${s2 != null ? `, archive ${mb(s2)} MB` : ''} of 500 MB each.${(s1 || 0) > 400 * 1048576 || (s2 || 0) > 400 * 1048576 ? ' WARNING: a database is above 400 MB; ask Claude to add a new archive database, or upgrade to Workers Paid (10 GB).' : ''}`);
+  if (att) L.push('A full copy of all your data is attached to this email (a .json.gz file). Keep these emails: each one can rebuild the app in Setup, Backup.');
   L.push('Paper trades only, not investment advice.');
   const url = await cfg(env, 'app_url'); if (url) L.push('Open Deep Study: ' + url);
-  await sendEmail(env, `Deep Study: weekly summary - ${fmtDay(day)}`, L.join('\n'));
+  await sendEmail(env, `Deep Study: weekly summary - ${fmtDay(day)}`, L.join('\n'), att);
 }
 
 // The automatic runs happen inside a Durable Object, which gets 30 seconds of computing per run even on the free plan
@@ -502,6 +570,7 @@ export class Runner {
       return new Response('started');
     }
     if (url.pathname === '/run') return new Response(JSON.stringify(await jobFor(this.env, mode, origin)), { headers: { 'content-type': 'application/json' } });
+    if (url.pathname.startsWith('/api/backups')) { try { return await handleBackups(request, this.env, url); } catch (e) { return json({ error: 'Storage error: ' + String(e && e.message || e).slice(0, 200) }, 500); } }
     return new Response('not found', { status: 404 });
   }
   async alarm() {
@@ -549,7 +618,7 @@ async function handleAi(request, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/api/status') return json({ ok: true, ai: !!env.ANTHROPIC_API_KEY && !!env.APP_PASSWORD, web: true, key: !!env.ANTHROPIC_API_KEY, password: !!env.APP_PASSWORD, store: !!env.DB, auto: !!env.ANTHROPIC_API_KEY && !!env.DB, runner: !!env.RUNNER });
+    if (url.pathname === '/api/status') return json({ ok: true, ai: !!env.ANTHROPIC_API_KEY && !!env.APP_PASSWORD, web: true, key: !!env.ANTHROPIC_API_KEY, password: !!env.APP_PASSWORD, store: !!env.DB, auto: !!env.ANTHROPIC_API_KEY && !!env.DB, runner: !!env.RUNNER, archive: !!env.ARCHIVE });
     if (url.pathname === '/api/ai' && request.method === 'POST') return handleAi(request, env);
     if (url.pathname === '/api/db' || url.pathname.startsWith('/api/backups')) {
       if (!env.DB) return json({ error: 'Cloud storage (D1 binding DB) is not set up.', code: 'no_store' }, 503);
@@ -557,7 +626,11 @@ export default {
       if (!authed(request, env)) return json({ error: 'Wrong or missing app password.', code: 'bad_password' }, 401);
       try {
         if (url.pathname === '/api/db' && request.method === 'POST') { await setup(env); return await handleDb(request, env); }
-        if (url.pathname.startsWith('/api/backups')) return await handleBackups(request, env, url);
+        if (url.pathname.startsWith('/api/backups')) {
+          const stub = runner(env, 'backups'); // restoring a past day is heavy work: do it in the Durable Object
+          if (stub) { const r = await stub.fetch(new Request('https://runner' + url.pathname + url.search, { method: request.method })); return new Response(r.body, { status: r.status, headers: r.headers }); }
+          return await handleBackups(request, env, url);
+        }
       } catch (e) { return json({ error: 'Storage error: ' + String(e && e.message || e).slice(0, 200), code: 'storage' }, 500); }
       return json({ error: 'Not found.' }, 404);
     }

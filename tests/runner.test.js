@@ -52,7 +52,7 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   // 2. nightly on a weekday where the pre-market run did not finish: emails a warning, no catch-up needed for close
   at('2026-12-22T18:17:00Z'); p = null;
   await W.scheduled({ scheduledTime: Date.UTC(2026, 11, 22, 18, 17) }, env, { waitUntil: x => { p = x; } }); await p; await objs.nightly.r.alarm();
-  ok(D1.raw.prepare('SELECT COUNT(*) n FROM snaps').get().n === 1, 'nightly backup saved');
+  ok(D1.raw.prepare('SELECT COUNT(*) n FROM history').get().n >= 1 && D1.raw.prepare('SELECT COUNT(*) n FROM full').get().n >= 1, 'nightly backup saved (day history + first full copy)');
   ok(mails.length === 2 && /did not finish/.test(mails[1].subject) && /pre-market/.test(mails[1].text), 'nightly check warned that the 8:41 run did not finish');
 
   // 3. next weekday the after-close run never happened: the nightly job runs it by itself
@@ -67,6 +67,18 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   const wk = mails.slice(before).find(m => /weekly summary/.test(m.subject));
   ok(wk && /WEEK ENDING/.test(wk.text) && /HEALTH: \d+ of \d+ automatic runs/.test(wk.text), 'Saturday weekly summary email sent');
 
+  // 4b. any past day can be rebuilt: change an item, then ask for the earlier day
+  const getDay = async day => (await W.fetch(new Request('https://x.example/api/backups/' + day, { headers: { 'x-app-key': 'pw' } }), env)).json();
+  D1.raw.prepare("UPDATE docs SET data = json_set(data, '$.name', 'BSE Ltd (renamed)'), at = ? WHERE path = 'stocks/BSE'").run(new Date().toISOString());
+  at('2026-12-27T18:17:00Z');
+  await objs.nightly.r.fetch(new Request('https://runner/start?mode=nightly')); await objs.nightly.r.alarm();
+  const old = await getDay('2026-12-23'), now = await getDay('2026-12-27');
+  ok(old.stocks.BSE.main.name === 'BSE Ltd' && now.stocks.BSE.main.name === 'BSE Ltd (renamed)', 'any past day can be restored: 23 Dec shows the old value, 27 Dec the new one');
+  ok(objs.backups, 'restores run inside the Durable Object');
+  const list = await (await W.fetch(new Request('https://x.example/api/backups', { headers: { 'x-app-key': 'pw' } }), env)).json();
+  ok(list.days.length >= 3 && list.days[0].day >= list.days[list.days.length - 1].day, 'backup list shows every restorable day, newest first (' + list.days.length + ')');
+  const wk2 = mails.find(m => /weekly summary/.test(m.subject));
+  ok(wk2 && wk2.attachments && /\.json\.gz$/.test(wk2.attachments[0].filename), 'weekly email carries a full backup file');
   // 5. monthly AI budget reached: keeps trading, skips extra research
   at('2026-12-28T10:34:00Z');
   D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('max_calls_month','1'),('calls:2026-12','999')").run();

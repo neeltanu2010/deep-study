@@ -107,7 +107,7 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   // scheduled: the right job by hour
   let p = null; const ctx = { waitUntil: x => { p = x; } };
   await W.scheduled({ scheduledTime: Date.UTC(2026, 11, 22, 18, 17) }, env, ctx); await p;
-  ok(D1.raw.prepare('SELECT COUNT(*) n FROM snaps').get().n >= 1, 'nightly job saves a backup');
+  ok(D1.raw.prepare('SELECT COUNT(*) n FROM history').get().n >= 1 && D1.raw.prepare('SELECT COUNT(*) n FROM full').get().n >= 1, 'nightly job saves a backup');
   // a failing Claude API: nothing is lost, a problem email is sent
   global.fetch = async (u, o) => { if (String(u).includes('api.resend.com')) { mails.push(JSON.parse(o.body)); return new Response('{}', { status: 200 }); } return new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 529 }); };
   const before = D1.raw.prepare('SELECT COUNT(*) n FROM docs').get().n;
