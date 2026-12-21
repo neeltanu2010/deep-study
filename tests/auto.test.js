@@ -81,19 +81,21 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   ok(yahoo.length === 2 && docs.includes('stocks/BSE/series/stock') && docs.includes('stocks/BSE/series/index'), 'price history imported for the stock and the index');
   ok(s.studied && s.studied.length === 2, 'studied 2 things by itself: ' + (s.studied || []).join('; '));
   ok(typeof main.learnLog.slice(-1)[0].score === 'number' && main.learnLog.slice(-1)[0].parts.length === 7, 'readiness score and its 7 parts saved in the learning diary (' + main.learnLog.slice(-1)[0].score + '/100)');
-  ok(/READINESS SCORE \(cumulative\): [\d.]+\/100/.test(r.report.email.text), 'email shows the cumulative readiness score');
+  ok(/READINESS SCORE: [\d.]+\/100/.test(r.report.email.text) && /WHAT THE CLOUD DID TODAY/.test(r.report.email.text) && /EVERYTHING SO FAR/.test(r.report.email.text), 'master email has the readiness score, what the cloud did today, and everything so far');
   ok(r.report.email && /WHAT IT LEARNED TODAY/.test(r.report.email.text) && /HOW IT WILL DO BETTER TOMORROW/.test(r.report.email.text), 'report has the learning sections');
   console.log('\n----- report -----\n' + r.report.email.text + '\n------------------');
   // email set up -> sent
   D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('resend_key','rk'),('mail_to','me@example.com'),('mail_from','Deep Study <ds@example.com>')").run();
   r = await run('close');
-  ok(r.ok && mails.length === 1 && mails[0].to[0] === 'me@example.com' && /daily update/.test(mails[0].subject), 'daily email sent through the email service');
+  ok(r.ok && mails.length === 1 && mails[0].to[0] === 'me@example.com' && /Deep Study daily report/.test(mails[0].subject), 'daily master email sent through the email service');
   ok(r.report.stocks[0].newNews.length === 0, 'the same story found again is not saved twice');
   // pre-market run: email only if a trade was made
   global.HEADLINE = 'BSE December derivatives turnover hits record high, market share rises';
   r = await run('pre');
   ok(r.ok, 'pre-market run finished');
-  ok(mails.length === 2 && /pre-market/.test(mails[1].subject), 'pre-market email sent because a decision was made');
+  ok(mails.length === 1, 'no separate pre-market email (its work goes into the daily master email)');
+  r = await run('close');
+  ok(mails.length === 2 && /8:41 am before the open: done/.test(mails[1].text) && /record high/.test(mails[1].text), 'next master email includes the 8:41 run, its news and trades');
   // keep running: the study queue empties by itself
   for (let i = 0; i < 25; i++) await run('pre');
   const m2 = JSON.parse(D1.raw.prepare("SELECT data FROM docs WHERE path='stocks/BSE'").get().data);
@@ -113,6 +115,6 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   const before = D1.raw.prepare('SELECT COUNT(*) n FROM docs').get().n;
   r = await run('close');
   ok(D1.raw.prepare('SELECT COUNT(*) n FROM docs').get().n >= before, 'data kept when Claude is down');
-  ok(mails.length === 3 && /PROBLEMS IN THIS RUN/.test(mails[2].text), 'email still sent, listing the problems, when steps fail');
+  ok(mails.length === 3 && /PROBLEMS TODAY/.test(mails[2].text), 'master email still sent, listing the problems, when steps fail');
   console.log('\nERRORS:', errors.length); process.exit(errors.length ? 1 : 0);
 })().catch(e => { console.log('CRASH', e); process.exit(1); });

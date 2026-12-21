@@ -81,6 +81,7 @@ async function callClaude(env, messages, web) {
 // One full answer from Claude: model fallback, web search (dropped if refused), and continuing a paused turn.
 async function askClaude(env, messages, wantWeb) {
   let msgs = messages, web = wantWeb, blocks = [];
+  const usage = { input: 0, output: 0, searches: 0 };
   for (let turn = 0; turn < 4; turn++) {
     let { r, data } = await callClaude(env, msgs, web);
     if (!r.ok && web && r.status === 400) { web = false; ({ r, data } = await callClaude(env, msgs, false)); }
@@ -90,10 +91,11 @@ async function askClaude(env, messages, wantWeb) {
       return { error: msg, code };
     }
     blocks = blocks.concat(Array.isArray(data.content) ? data.content : []);
+    const u = data.usage || {}; usage.input += u.input_tokens || 0; usage.output += u.output_tokens || 0; usage.searches += (u.server_tool_use && u.server_tool_use.web_search_requests) || 0;
     if (data.stop_reason !== 'pause_turn') break;
     msgs = msgs.concat([{ role: 'assistant', content: data.content }]);
   }
-  return pack({ content: blocks }, web);
+  return Object.assign(pack({ content: blocks }, web), { usage });
 }
 
 function pack(data, web) {
@@ -197,7 +199,7 @@ async function gunzipB64(b64) {
    history (live database): the end-of-day version of every item that changed that day, compressed. Never deleted,
      so the data as it was on ANY past day can be rebuilt.
    full (archive database): a complete compressed copy every week. Never deleted.
-   email: a complete copy is attached to the Saturday summary, so a copy also lives outside Cloudflare.
+   email: a complete copy is attached to the daily master email every Friday, so a copy also lives outside Cloudflare.
    This grows by roughly 100-150 MB a year at most, well inside the free 500 MB per database for 3+ years. */
 const archiveDb = env => env.ARCHIVE || env.DB;
 const READY_A = new WeakMap();
@@ -209,7 +211,7 @@ function setupArchive(env) {
 async function recordHistory(env) {
   await setup(env);
   const t0 = new Date().toISOString(), last = (await cfg(env, 'hist_at')) || '', day = indiaDay();
-  const rows = (await env.DB.prepare('SELECT path, data FROM docs WHERE at > ?').bind(last).all()).results || [];
+  const rows = (await env.DB.prepare('SELECT path, data FROM docs WHERE at >= ?').bind(last).all()).results || [];
   const dels = (await env.DB.prepare('SELECT DISTINCT path FROM trash WHERE deleted > ?').bind(last).all()).results || [];
   const live = new Set(rows.map(r => r.path)), still = new Set(((await env.DB.prepare('SELECT path FROM docs').all()).results || []).map(r => r.path));
   const st = [];
@@ -358,84 +360,113 @@ const fmtDay = d => { if (!d) return ''; const [y, m, dd] = String(d).slice(0, 1
 const sitWord = s => (s === 'up' ? 'LONG (expects a rise)' : s === 'down' ? 'SHORT (expects a fall)' : 'STAND ASIDE (move too small to trade)');
 
 // The daily email, in easy English, built only from numbers the app computed.
-function buildReport(rep, snapDays, appUrl) {
-  const L = [];
-  const day = fmtDay(rep.day);
+const pctTxt = v => (v == null ? '-' : v + '%');
+const listNews = (L, arr) => arr.forEach(n => { const e = n.expected || {}; L.push(`- ${n.headline}\n  Market reacts on ${fmtDay(n.date)}. AI expects ${e.dir || '?'} ${e.low != null ? sgn(e.low) + ' to ' + sgn(e.high) : ''} over ${e.horizon || '1 week'} (${e.conf || '?'} confidence).${n.threat ? '\n  WARNING (your kill criteria): ' + n.threat : ''}${n.hs ? '\n  Found after the market could react: not used to judge the AI.' : ''}`); });
+const listTrades = (L, arr) => arr.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)}, expected ${sgn(t.v)}${t.strat ? ', option idea: ' + t.strat : ''}.${t.counted ? '' : ' (Not counted: made after the market could react, or a second trade for the same day.)'}`));
+const stepName = { prices: 'closing prices (AI search)', news: 'news search', outcome: 'price reaction looked up', lesson: 'mistake studied, lesson written', expectations: 'market expectations and option IV', calendar: 'events calendar', macro: 'macro map', backtest: 'walk-forward backtest' };
+
+// THE daily master email: everything the app did today and everything so far, in one place.
+function buildMaster(rep, ctx) {
+  const L = [], day = fmtDay(rep.day), dg = ctx.digest || {}, tot = ctx.totals || {};
+  const credit = rep.credit || 'ok';
+  if (credit === 'out') L.push('!! CLAUDE API CREDIT HAS RUN OUT. News, new paper trades and studying are paused; your data and backups are safe. Fix: add credit at https://console.anthropic.com (Settings, Billing). The app restarts by itself.', '');
+  else if (credit === 'back') L.push('Good news: Claude API credit is working again, everything has restarted.', '');
   for (const s of rep.stocks) {
-    if (rep.mode === 'close') {
-      L.push('PRICE TODAY');
-      if (s.close && s.close.date === rep.day) {
-        const p = s.close.prev; const ch = p && p.close ? (s.close.close / p.close - 1) * 100 : null; const ich = p && p.idx && s.close.idx ? (s.close.idx / p.idx - 1) * 100 : null;
-        L.push(`- ${s.name} closed at Rs ${s.close.close}${ch != null ? ` (${sgn(ch)})` : ''}${ich != null ? `; Nifty 50 ${sgn(ich)}` : ''}.`);
-      } else L.push(`- No confirmed closing price for today yet${s.close ? ` (last stored: Rs ${s.close.close} on ${fmtDay(s.close.date)})` : ''}.`);
+    const v = s.vs || {}, a = v.app || {}, t = s.learnToday || {}, b = s.learnBefore || {};
+    // 1. readiness
+    if (s.ready) {
+      const pv = s.ready.prev, d = pv && pv.score != null ? +(s.ready.score - pv.score).toFixed(1) : null;
+      L.push(`READINESS SCORE: ${s.ready.score}/100${d != null ? ` (${d >= 0 ? '+' : ''}${d} since ${fmtDay(pv.date)})` : ''} - ${s.ready.level}`);
+      L.push(`Today's measured score: ${s.ready.raw}/100 (the main score moves a quarter of the way toward it each day). Ready for a real trade only at 90+ for 10 trading days${s.ready.streak ? ` (now ${s.ready.streak} day${s.ready.streak > 1 ? 's' : ''})` : ''}.`);
+      if (s.ready.moves && s.ready.moves.length) L.push('Why it moved: ' + s.ready.moves.slice(0, 4).map(m => `${m.name} ${m.d > 0 ? '+' : ''}${m.d}`).join(', ') + '.');
+      s.ready.parts.forEach(p => L.push(`- ${p.name}: ${p.pts}/${p.max}. ${p.how}`));
+      if (s.scoreTrend && s.scoreTrend.length > 1) L.push('Last days: ' + s.scoreTrend.map(x => `${fmtDay(x.date).slice(0, -5)} ${x.score}`).join(' > ') + '.');
       L.push('');
     }
-    L.push('NEWS FOUND' + (rep.mode === 'pre' ? ' BEFORE THE OPEN' : ' TODAY'));
-    if (!s.newNews.length) L.push('- Nothing new that matters for the share price.');
-    s.newNews.forEach(n => { const e = n.expected || {}; L.push(`- ${n.headline}\n  Market reacts on: ${fmtDay(n.date)}. AI expects ${e.dir || '?'} ${e.low != null ? sgn(e.low) + ' to ' + sgn(e.high) : ''} over ${e.horizon || '1 week'} (${e.conf || '?'} confidence).${n.threat ? '\n  WARNING (your kill criteria): ' + n.threat : ''}${n.hs ? '\n  Found after the market could react, so it is not used to judge the AI.' : ''}`); });
+    // 2. price
+    L.push('PRICE TODAY');
+    if (s.close && s.close.date === rep.day) {
+      const p = s.close.prev, ch = p && p.close ? (s.close.close / p.close - 1) * 100 : null, ich = p && p.idx && s.close.idx ? (s.close.idx / p.idx - 1) * 100 : null;
+      L.push(`- ${s.name} closed at Rs ${s.close.close}${ch != null ? ` (${sgn(ch)})` : ''}${ich != null ? `; Nifty 50 ${sgn(ich)}` : ''}.`);
+    } else L.push(`- No closing price for today yet${s.close ? ` (last: Rs ${s.close.close} on ${fmtDay(s.close.date)})` : ''}. On market holidays this is normal.`);
     L.push('');
-    L.push('PAPER TRADES MADE');
-    if (!s.opened.length) L.push('- None.');
-    s.opened.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)}, expected ${sgn(t.v)}${t.strat ? ', option idea: ' + t.strat : ''}.${t.counted ? '' : ' (Not counted in the score: made after the market could react, or a second trade for the same day.)'}`));
+    // 3. what the cloud did
+    L.push('WHAT THE CLOUD DID TODAY (nothing needed from you)');
+    if (dg.night) L.push(`- Last night 11:47 pm: backup ${dg.night.ok ? 'saved' : 'had a problem'}${dg.night.history && dg.night.history.changed != null ? ` (${dg.night.history.changed} changed items kept)` : ''}${dg.night.full ? ', plus a full weekly copy' : ''}${dg.night.catchup ? ', and it re-ran a missed after-close run' : ''}.`);
+    else L.push('- Last night 11:47 pm: no backup record yet (the first one runs tonight).');
+    if (dg.pre) L.push(`- 8:41 am before the open: ${dg.pre.ok ? 'done' : 'stopped: ' + (dg.pre.error || 'unknown')}${dg.pre.ok ? ` - ${dg.pre.news} news item${dg.pre.news === 1 ? '' : 's'}, ${dg.pre.trades} paper trade${dg.pre.trades === 1 ? '' : 's'} (${dg.pre.fair} counted)${dg.pre.studied && dg.pre.studied.length ? ', studied: ' + dg.pre.studied.join('; ') : ''}` : ''}${dg.pre.minutes ? ` (${dg.pre.minutes} min)` : ''}.`);
+    else L.push('- 8:41 am before the open: did not run today.');
+    const did = (rep.steps || []).map(([n, r]) => stepName[n] ? stepName[n] + (typeof r === 'number' ? ` (${r})` : '') : null).filter(Boolean);
+    L.push(`- 4:04 pm after the close: done${rep.minutes ? ` in ${rep.minutes} min` : ''}. ${rep.prices && rep.prices.length ? 'Price history: ' + rep.prices.join('; ') + '. ' : ''}${did.length ? 'Also: ' + [...new Set(did)].join(', ') + '. ' : ''}${s.studied && s.studied.length ? 'Studied: ' + s.studied.join('; ') + '.' : ''}`);
+    if (rep.calls) L.push(`- Claude API today: ${(rep.calls.run || 0) + (dg.pre && dg.pre.calls ? dg.pre.calls.run || 0 : 0)} calls, ${rep.calls.searches || 0} web searches in this run; ${rep.calls.month} calls this month (limit ${rep.calls.cap}).`);
     L.push('');
-    if (rep.mode === 'close') {
-      L.push('TRADES SCORED TODAY');
-      if (!s.scored.length) L.push('- None finished today.');
-      s.scored.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)} -> stock moved ${sgn(t.move)}${t.vsIndex ? ' versus Nifty' : ''}; result after costs ${sgn(t.pnl)} = ${t.win ? 'WIN' : 'LOSS'}${t.counted ? '' : ' (not counted)'}.`));
-      L.push('');
-      const v = s.vs || {}, a = v.app || {};
-      L.push('SCORECARD (fair trades only)');
-      L.push(`- Scored trades: ${a.n || 0}. Win rate: ${a.rate == null ? '-' : a.rate + '%'}. Average per trade: ${a.avg == null ? '-' : sgn(a.avg)}.`);
-      if (v.long && v.long.n) L.push(`- Simple rules on the same days: always buy ${v.long.rate}% wins (${sgn(v.long.avg)}), always sell ${v.short.rate}% wins (${sgn(v.short.avg)}).`);
-      if (v.verdict) L.push('- ' + v.verdict.text);
-      L.push('');
-      const t = s.learnToday || {}, b = s.learnBefore || {};
-      if (s.ready) {
-        const pv = s.ready.prev, d = pv && pv.score != null ? +(s.ready.score - pv.score).toFixed(1) : null;
-        L.push(`READINESS SCORE (cumulative): ${s.ready.score}/100${d != null ? ` (${d >= 0 ? '+' : ''}${d} since ${fmtDay(pv.date)})` : ''} - ${s.ready.level}`);
-        L.push(`Today's measured score: ${s.ready.raw}/100. Each day the cumulative score moves a quarter of the way toward it, so it builds up over time and falls when results get worse.`);
-        if (s.ready.moves && s.ready.moves.length) L.push('Why it moved: ' + s.ready.moves.slice(0, 4).map(m => `${m.name} ${m.d > 0 ? '+' : ''}${m.d}`).join(', ') + '.');
-        L.push('You are ready for a real trade only when it stays at 90+ for 10 trading days' + (s.ready.streak ? ` (now ${s.ready.streak} day${s.ready.streak > 1 ? 's' : ''} at 90+)` : '') + '.');
-        L.push("Today's measured score, part by part:");
-        s.ready.parts.forEach(p => L.push(`- ${p.name}: ${p.pts}/${p.max}. ${p.how}`));
-        L.push('');
-      }
-      L.push('WHAT IT LEARNED TODAY');
-      const dE = (t.events || 0) - (b.events || 0);
-      L.push(`- Its memory now holds ${t.events || 0} events with known price reactions${s.learnBefore ? ` (${dE >= 0 ? '+' : ''}${dE} since ${fmtDay(b.date)})` : ''}.`);
-      if (t.err5 != null) L.push(`- Average miss of its 1-week forecasts: ${t.err5}%${b.err5 != null ? (t.err5 < b.err5 ? ` (better than ${b.err5}%)` : t.err5 > b.err5 ? ` (worse than ${b.err5}%; new events surprised it)` : ' (same as before)') : ''}.`);
-      if (t.aiN >= 3) L.push(`- The AI's past forecasts were ${t.aiScale < 0.95 ? 'too big' : t.aiScale > 1.05 ? 'too small' : 'about right'}: it now multiplies them by ${t.aiScale}. AI got the direction right ${t.aiHit}% of the time (${t.aiN} fair forecasts).`);
-      else L.push(`- It needs at least 3 fair AI forecasts with known results before it can correct the AI's size (has ${t.aiN || 0}).`);
-      if (s.studied && s.studied.length) L.push('- Studied by itself today: ' + s.studied.join('; ') + `. Study tasks done: ${s.mastery ? s.mastery.d + ' of ' + s.mastery.t : '?'}.`);
-      if (rep.prices && rep.prices.length) L.push('- Price history: ' + rep.prices.join('; ') + '.');
-      s.newLessons.forEach(x => L.push(`- New lesson from a miss ("${x.headline}"): ${x.lesson}`));
-      if (!s.newLessons.length) L.push('- No new lesson today (no new mistakes to study).');
-      L.push('');
-      L.push('HOW IT WILL DO BETTER TOMORROW');
-      if (s.allLessons.length) L.push('- It will apply these lessons when it judges new news:\n' + s.allLessons.map(x => '    * ' + x).join('\n'));
-      if (t.top && t.top.length) L.push('- Signals it trusts most for the 1-week move: ' + t.top.map(([n, w]) => `${n} (${sgn(w)})`).join(', ') + '.');
-      if (t.aiN >= 3) L.push(`- New AI forecasts will be scaled by ${t.aiScale} so their size matches real moves.`);
-      const need = Math.max(0, (v.need || 20) - (a.n || 0));
-      L.push(need ? `- It needs ${need} more fair scored trades before anyone can say whether it beats simple rules.` : '- It has enough trades to compare with simple rules; the verdict above is updated every day.');
-      L.push(`- Tomorrow 8:41 am it looks for overnight news so it can decide before the market opens.`);
-      if (s.next && s.next.length) L.push('- Coming up: ' + s.next.map(e => `${fmtDay(e.date)} ${e.name}`).join('; ') + '.');
-      L.push('');
-    }
+    // 4. news and trades (both runs)
+    const preNews = (dg.pre && dg.pre.newsList) || [], preTrades = (dg.pre && dg.pre.opened) || [];
+    L.push('NEWS FOUND TODAY');
+    if (!preNews.length && !s.newNews.length) L.push('- Nothing new that matters for the share price.');
+    listNews(L, [...preNews, ...s.newNews]);
+    L.push('');
+    L.push('PAPER TRADES MADE TODAY');
+    if (!preTrades.length && !s.opened.length) L.push('- None.');
+    listTrades(L, [...preTrades, ...s.opened]);
+    L.push('');
+    L.push('TRADES SCORED TODAY');
+    if (!s.scored.length) L.push('- None finished today.');
+    s.scored.forEach(x => L.push(`- ${x.headline}: ${sitWord(x.sit)} -> moved ${sgn(x.move)}${x.vsIndex ? ' versus Nifty' : ''}; after costs ${sgn(x.pnl)} = ${x.win ? 'WIN' : 'LOSS'}${x.counted ? '' : ' (not counted)'}${x.optRet != null ? `; option strategy (simulated) ${sgn(x.optRet)} on risk` : ''}.`));
+    L.push('');
+    // 5. scorecard
+    L.push('SCORECARD (fair trades only, since the start)');
+    L.push(`- Scored trades: ${a.n || 0}. Win rate: ${pctTxt(a.rate)}. Average per trade after costs: ${a.avg == null ? '-' : sgn(a.avg)}.`);
+    if (v.long && v.long.n) L.push(`- Simple rules on the same days: always buy ${v.long.rate}% wins (${sgn(v.long.avg)}), always sell ${v.short.rate}% wins (${sgn(v.short.avg)}), coin flip 50%.`);
+    if (v.bh) L.push(`- Buy and hold since the first trade: ${sgn(v.bh.pct)}.`);
+    if (v.verdict) L.push('- ' + v.verdict.text);
+    L.push('');
+    // 6. learning
+    L.push('WHAT IT LEARNED TODAY');
+    const dE = (t.events || 0) - (b.events || 0);
+    L.push(`- Memory: ${t.events || 0} events with known price reactions${s.learnBefore ? ` (${dE >= 0 ? '+' : ''}${dE} since ${fmtDay(b.date)})` : ''}.`);
+    if (t.err5 != null) L.push(`- Average miss of its 1-week forecasts: ${t.err5}%${b.err5 != null ? (t.err5 < b.err5 ? ` (better than ${b.err5}%)` : t.err5 > b.err5 ? ` (worse than ${b.err5}%: new events surprised it)` : ' (same)') : ''}.`);
+    if (t.aiN >= 3) L.push(`- AI forecasts were ${t.aiScale < 0.95 ? 'too big' : t.aiScale > 1.05 ? 'too small' : 'about right'}: now scaled by ${t.aiScale}. AI direction right ${t.aiHit}% (${t.aiN} fair forecasts).`);
+    else L.push(`- Needs 3 fair AI forecasts with known results to correct the AI's size (has ${t.aiN || 0}).`);
+    s.newLessons.forEach(x => L.push(`- New lesson from a miss ("${x.headline}"): ${x.lesson}`));
+    if (!s.newLessons.length) L.push('- No new lesson today.');
+    L.push('');
+    L.push('HOW IT WILL DO BETTER TOMORROW');
+    if (s.allLessons.length) L.push('- Lessons it applies to new news:\n' + s.allLessons.map(x => '    * ' + x).join('\n'));
+    if (t.top && t.top.length) L.push('- Signals it trusts most: ' + t.top.map(([n, w]) => `${n} (${sgn(w)})`).join(', ') + '.');
+    const need = Math.max(0, (v.need || 20) - (a.n || 0));
+    L.push(need ? `- Needs ${need} more fair scored trades before anyone can judge it against simple rules.` : '- Enough trades to judge it; the verdict above updates daily.');
+    if (s.next && s.next.length) L.push('- Coming up: ' + s.next.map(e => `${fmtDay(e.date)} ${e.name}`).join('; ') + '.');
+    L.push('');
+    if (rep.tuned && rep.tuned.to != null) { L.push('SETTING CHANGED BY ITSELF'); L.push(`- Trade bar changed from ${rep.tuned.from}% to ${rep.tuned.to}%. ${rep.tuned.why}`); L.push(''); }
+    // 7. everything so far
+    const at = s.allTime || {};
+    L.push('EVERYTHING SO FAR');
+    L.push(`- Running since ${fmtDay(at.since || tot.since)} (${tot.days || '?'} days). Automatic runs: ${tot.ok || 0} finished, ${tot.failed || 0} stopped.`);
+    L.push(`- News studied: ${at.news || 0}. Events in memory: ${at.events || 0}. Paper trades made: ${at.made || 0} (${at.fair || 0} counted as fair), ${at.scored || 0} scored, ${at.wins || 0} wins.`);
+    L.push(`- Study tasks done: ${s.mastery ? s.mastery.d + ' of ' + s.mastery.t : '?'}. Lessons from mistakes: ${at.lessons || 0}. Self-test quizzes: ${at.quizzes || 0}.`);
+    L.push(`- Backups: ${ctx.days || 0} day${ctx.days === 1 ? '' : 's'} can be restored; every day's changes are kept forever plus a full copy each week${ctx.storage ? ` (storage: live ${ctx.storage.live} MB, archive ${ctx.storage.archive} MB of 500 MB each)` : ''}.`);
+    if (tot.calls != null) L.push(`- Claude API calls: ${tot.calls} in total.`);
+    L.push('');
   }
-  if (rep.tuned && rep.tuned.to != null) { L.push('SETTING CHANGED BY ITSELF'); L.push(`- Trade bar changed from ${rep.tuned.from}% to ${rep.tuned.to}%. ${rep.tuned.why}`); L.push(''); }
-  if (rep.errors && rep.errors.length) {
-    L.push('PROBLEMS IN THIS RUN'); rep.errors.forEach(e => L.push('- ' + e));
-    if (rep.errors.some(e => /credit balance|billing/i.test(e))) L.push('- FIX: your Claude API credit is used up. Add credit at console.anthropic.com (Billing). The app waits and carries on by itself once there is credit.');
-    L.push('');
-  }
-  if (rep.calls) L.push(`Claude API calls: ${rep.calls.run} in this run, ${rep.calls.month} this month (limit ${rep.calls.cap}; above it the app skips extra research but keeps trading and learning).`);
-  L.push('BACKUP');
-  L.push(`- All data is saved in Cloudflare cloud storage. ${snapDays} day${snapDays === 1 ? '' : 's'} can be restored so far. Every night at 11:47 pm it keeps that day's version of everything that changed (never deleted), a full copy goes to a separate archive every week, and a full copy is attached to the Saturday email.`);
-  L.push('');
+  const errs = [...((ctx.digest && ctx.digest.pre && ctx.digest.pre.errors) || []).map(e => '8:41 am: ' + e), ...(rep.errors || []).map(e => '4:04 pm: ' + e)];
+  if (errs.length) { L.push('PROBLEMS TODAY'); errs.forEach(e => L.push('- ' + e)); if (errs.some(e => /credit balance|billing/i.test(e))) L.push('- FIX: add Claude API credit at console.anthropic.com (Billing).'); L.push(''); }
+  if (ctx.attached) L.push('A full copy of all your data is attached (.json.gz). Keep it: Setup, Backup can rebuild the app from it.', '');
   L.push('Paper trades only, not investment advice.');
-  if (appUrl) L.push('Open Deep Study: ' + appUrl);
-  const subject = rep.mode === 'pre' ? `Deep Study: pre-market decisions - ${day}` : `Deep Study: BSE Ltd daily update - ${day}`;
-  return { subject, text: L.join('\n') };
+  if (ctx.appUrl) L.push('Open Deep Study: ' + ctx.appUrl);
+  return { subject: `Deep Study daily report - ${day}${credit === 'out' ? ' - Claude credit has run out' : ''}`, text: L.join('\n') };
+}
+// When the after-close run could not finish at all: the day's master email still goes out, from the night job.
+function buildFallback(ctx) {
+  const L = ['TODAY\'S AFTER-CLOSE RUN DID NOT FINISH', 'Your data is safe: a run that stops early changes nothing, and tonight\'s backup was saved. The next run tries again by itself.', ''];
+  const dg = ctx.digest || {};
+  if (dg.pre) L.push(`- 8:41 am: ${dg.pre.ok ? `done (${dg.pre.news} news, ${dg.pre.trades} paper trades)` : 'stopped: ' + (dg.pre.error || 'unknown')}.`);
+  if (ctx.closeError) L.push(`- 4:04 pm: stopped: ${ctx.closeError}.`);
+  if (ctx.credit === 'out' || /credit balance|billing/i.test(ctx.closeError || '')) L.push('- Cause: Claude API credit has run out. Fix: add credit at https://console.anthropic.com (Settings, Billing).');
+  else L.push('- Common causes: Claude API busy or out of credit, or a network problem. Details: app, Setup, Automatic runs.');
+  L.push('', `Backups: ${ctx.days || 0} days can be restored.`);
+  if (ctx.appUrl) L.push('Open Deep Study: ' + ctx.appUrl);
+  return { subject: `Deep Study daily report - ${fmtDay(indiaDay())} - run did not finish`, text: L.join('\n') };
 }
 
 async function sendEmail(env, subject, text, attachments) {
@@ -450,7 +481,50 @@ async function sendEmail(env, subject, text, attachments) {
   } catch (e) { return { sent: false, why: 'could not reach the email service' }; }
 }
 
-// One automatic run: load all data, let the app do the work, save, then email.
+// Claude API credit: an email the first time it runs out (and once a day while it stays out), and one when it works again.
+// Claude API credit status, shown at the top of the daily master email ('out' when it has run out, 'back' the day it works again).
+async function creditCheck(env, billing, okCalls) {
+  const out = (await cfg(env, 'credit_out')) === '1';
+  if (billing) { await setCfg(env, 'credit_out', '1'); return 'out'; }
+  if (out && okCalls > 0) { await setCfg(env, 'credit_out', '0'); return 'back'; }
+  return out ? 'out' : 'ok';
+}
+// What the cloud did today: the 8:41 am run, this run, and last night's backup (for the daily email).
+async function dayDigest(env, at) {
+  const day = indiaDay(), from = new Date(Date.parse(day + 'T00:00:00+05:30')).toISOString();
+  const rows = (await env.DB.prepare('SELECT at, mode, ok, report FROM runs WHERE at >= ? ORDER BY id').bind(new Date(Date.parse(from) - 864e5).toISOString()).all()).results || [];
+  const parse = x => { try { return JSON.parse(x.report) || {}; } catch (e) { return {}; } };
+  const pre = rows.filter(r => r.mode === 'pre' && r.at >= from).pop(), night = rows.filter(r => r.mode === 'nightly' && r.at < from).pop();
+  const out = { pre: null, night: null };
+  if (pre) { const p = parse(pre), s = (p.stocks || [])[0] || {}; out.pre = { ok: !!pre.ok, error: p.error || null, errors: p.errors || [], news: (s.newNews || []).length, trades: (s.opened || []).length, fair: (s.opened || []).filter(t => t.counted).length, studied: s.studied || [], calls: p.calls || null, minutes: p.minutes || null, newsList: s.newNews || [], opened: s.opened || [] }; }
+  if (night) { const n = parse(night); out.night = { ok: !!night.ok, ...n }; }
+  return out;
+}
+
+async function totals(env) {
+  const r = (await env.DB.prepare('SELECT ok, COUNT(*) AS n, MIN(at) AS first FROM runs WHERE mode != ? GROUP BY ok').bind('nightly').all()).results || [];
+  const c = (await env.DB.prepare("SELECT v FROM config WHERE k LIKE 'calls:%'").all()).results || [];
+  const first = r.map(x => x.first).filter(Boolean).sort()[0];
+  const since = first ? new Date(Date.parse(first) + 5.5 * 3600e3).toISOString().slice(0, 10) : indiaDay();
+  return { ok: (r.find(x => x.ok === 1) || {}).n || 0, failed: (r.find(x => x.ok === 0) || {}).n || 0, calls: c.reduce((t, x) => t + (+x.v || 0), 0), since, days: daysBetweenISO(since, indiaDay()) + 1 };
+}
+async function storageMB(env) { const mb = b => (b == null ? '?' : (b / 1048576).toFixed(1)); return { live: mb(await dbSize(env.DB)), archive: env.ARCHIVE ? mb(await dbSize(env.ARCHIVE)) : '-' }; }
+async function sendMaster(env, rep, origin) {
+  const day = indiaDay(), wd = new Date(day + 'T12:00:00Z').getUTCDay();
+  const ctx = { days: (await backupDays(env)).length, appUrl: (await cfg(env, 'app_url')) || origin || '', digest: await dayDigest(env, rep.at), totals: await totals(env), storage: await storageMB(env) };
+  let att = null;
+  if (wd === 5 || daysBetweenISO((await cfg(env, 'attach_day')) || '2000-01-01', day) >= 7) {
+    try { const f = await fullBackup(env); if (f.gz && f.gz.length < 9e6) { att = [{ filename: `deep-study-backup-${day}.json.gz`, content: f.gz }]; ctx.attached = true; } } catch (e) {}
+  }
+  const m = buildMaster(rep, ctx);
+  const email = await sendEmail(env, m.subject, m.text, att);
+  await setCfg(env, 'master_day', day);
+  if (att && email.sent) await setCfg(env, 'attach_day', day);
+  rep.email = { subject: m.subject, text: m.text };
+  return email;
+}
+
+// One automatic run: load all data, let the app do the work, save, then (after the close) send the daily master email.
 async function autoRun(env, mode, origin) {
   await setup(env);
   const lock = await cfg(env, 'lock');
@@ -461,32 +535,27 @@ async function autoRun(env, mode, origin) {
     if (!env.ANTHROPIC_API_KEY) throw new Error('The ANTHROPIC_API_KEY secret is missing in Cloudflare.');
     const db = await d1Db(env);
     const month = indiaDay().slice(0, 7), used = +(await cfg(env, 'calls:' + month) || 0), cap = +(await cfg(env, 'max_calls_month') || 1200);
-    let calls = 0;
+    let calls = 0, okCalls = 0, billing = null;
+    const tok = { input: 0, output: 0, searches: 0 };
     const sample = async (prompt, opts = {}) => {
       calls++;
       const messages = toMessages(prompt);
       const out = await askClaude(env, messages, !!opts.webSearch);
-      if (out.error) { const e = new Error(out.error); e.code = out.code; throw e; }
+      if (out.error) { if (out.code === 'billing') billing = out.error; const e = new Error(out.error); e.code = out.code; throw e; }
+      okCalls++; if (out.usage) { tok.input += out.usage.input; tok.output += out.usage.output; tok.searches += out.usage.searches; }
       return out;
     };
     let prices = [];
     if (mode === 'close') { try { prices = await importPrices(db); } catch (e) { prices = ['price history import failed']; } }
     try { rep = await runApp({ db, sample, mode, flags: { lowBudget: used >= cap } }); }
     finally { try { await setCfg(env, 'calls:' + month, used + calls); } catch (e) {} }
-    rep.prices = prices; rep.calls = { run: calls, month: used + calls, cap };
+    rep.prices = prices; rep.calls = { run: calls, ok: okCalls, month: used + calls, cap, ...tok }; rep.minutes = +((Date.now() - Date.parse(at)) / 60000).toFixed(1);
     rep.saved = await db.commit();
     ok = 1;
-    const opened = rep.stocks.reduce((n, s) => n + s.opened.length, 0);
-    if (mode === 'close' || opened) {
-      const days = (await backupDays(env)).length;
-      const appUrl = (await cfg(env, 'app_url')) || origin || '';
-      const m = buildReport(rep, days, appUrl);
-      email = await sendEmail(env, m.subject, m.text);
-      rep.email = { subject: m.subject, text: m.text };
-    }
+    rep.credit = await creditCheck(env, billing, okCalls);
+    if (mode === 'close') email = await sendMaster(env, rep, origin);
   } catch (e) {
     rep = Object.assign(rep || {}, { mode, error: String((e && e.message) || e) });
-    email = await sendEmail(env, 'Deep Study: automatic run had a problem', `The ${mode === 'pre' ? 'pre-market' : 'after-close'} run on ${fmtDay(at)} stopped: ${rep.error}\nNo data was lost: nothing is changed when a run stops early. The next run will try again.`);
   } finally {
     await env.DB.prepare('INSERT INTO runs (at, mode, ok, email, report) VALUES (?, ?, ?, ?, ?)').bind(at, mode, ok, JSON.stringify(email), JSON.stringify(rep).slice(0, 900000)).run();
     await env.DB.prepare('DELETE FROM config WHERE k = ?').bind('lock').run();
@@ -496,16 +565,22 @@ async function autoRun(env, mode, origin) {
 
 // 11:47 pm: save the day's backup, then check that today's automatic runs finished; if not, say so by email.
 async function nightly(env) {
-  try { await recordHistory(env); } catch (e) {}
+  const at = new Date().toISOString(), log = { history: null, full: false, catchup: null, storage: null };
+  try { log.history = await recordHistory(env); } catch (e) { log.history = { error: String(e && e.message || e) }; }
   try {
     await setupArchive(env);
     const lastFull = await archiveDb(env).prepare('SELECT MAX(day) AS d FROM full').first();
-    if (!lastFull || !lastFull.d || daysBetweenISO(lastFull.d, indiaDay()) >= 7) await fullBackup(env);
+    if (!lastFull || !lastFull.d || daysBetweenISO(lastFull.d, indiaDay()) >= 7) { await fullBackup(env); log.full = true; }
   } catch (e) {}
+  try { log.days = (await backupDays(env)).length; log.storage = { live: await dbSize(env.DB), archive: env.ARCHIVE ? await dbSize(env.ARCHIVE) : null }; } catch (e) {}
+  try { await nightlyChecks(env, log); } catch (e) {}
+  try { await env.DB.prepare('INSERT INTO runs (at, mode, ok, email, report) VALUES (?, ?, ?, ?, ?)').bind(at, 'nightly', log.history && !log.history.error ? 1 : 0, null, JSON.stringify(log)).run(); } catch (e) {}
+  return log;
+}
+async function nightlyChecks(env, log) {
   try {
     await setup(env);
     const day = indiaDay(), wd = new Date(day + 'T12:00:00Z').getUTCDay();
-    if (wd === 6) await weeklyEmail(env);
     if (wd === 0 || wd === 6) return;
     const from = new Date(Date.parse(day + 'T00:00:00+05:30')).toISOString();
     const r = await env.DB.prepare('SELECT mode, ok FROM runs WHERE at >= ?').bind(from).all();
@@ -514,47 +589,17 @@ async function nightly(env) {
     // self-healing: if the after-close run did not finish today, run it now (its trades count as late, but prices, scoring and learning catch up)
     if (missing.includes('close') && (await cfg(env, 'catchup')) !== day) {
       await setCfg(env, 'catchup', day);
-      const r2 = await autoRun(env, 'close');
+      const r2 = await autoRun(env, 'close'); log.catchup = !!(r2 && r2.ok);
       if (r2 && r2.ok) { missing.splice(missing.indexOf('close'), 1); try { await recordHistory(env); } catch (e) {} }
     }
-    if (!missing.length || (await cfg(env, 'warned')) === day) return;
-    await setCfg(env, 'warned', day);
-    await sendEmail(env, 'Deep Study: a run did not finish today', `Today's ${missing.map(m => m === 'pre' ? '8:41 am pre-market' : '4:04 pm after-close').join(' and ')} run did not finish.\nYour data is safe: a run that stops early changes nothing, and tonight's backup was saved. The app tries again at the next run by itself.\nCommon causes: the Claude API was busy, out of credit (add credit at console.anthropic.com), or a network problem. The details are in the app: Setup, Automatic runs.`);
+    // exactly one master email per weekday: if the after-close run never sent it, send a short one now
+    if ((await cfg(env, 'master_day')) === day) return;
+    const last = await env.DB.prepare("SELECT report FROM runs WHERE mode = 'close' AND at >= ? ORDER BY id DESC LIMIT 1").bind(from).first();
+    let closeError = null; try { closeError = last ? (JSON.parse(last.report) || {}).error : 'it did not start'; } catch (e) {}
+    const m = buildFallback({ digest: await dayDigest(env, new Date().toISOString()), closeError, credit: (await cfg(env, 'credit_out')) === '1' ? 'out' : 'ok', days: (await backupDays(env)).length, appUrl: await cfg(env, 'app_url') });
+    await sendEmail(env, m.subject, m.text);
+    await setCfg(env, 'master_day', day);
   } catch (e) {}
-}
-
-// Saturday night: one short email on how the week went, so you can see the trend without opening the app.
-async function weeklyEmail(env) {
-  const day = indiaDay();
-  if ((await cfg(env, 'weekly')) === day) return;
-  await setCfg(env, 'weekly', day);
-  const from = new Date(Date.parse(day + 'T00:00:00+05:30') - 7 * 864e5).toISOString();
-  const runs = (await env.DB.prepare('SELECT mode, ok FROM runs WHERE at >= ?').bind(from).all()).results || [];
-  const stocks = (await env.DB.prepare("SELECT path, data FROM docs WHERE parent = 'stocks'").all()).results || [];
-  const days = (await backupDays(env)).length;
-  let att = null; try { const f = await fullBackup(env); if (f.gz && f.gz.length < 9e6) att = [{ filename: `deep-study-backup-${day}.json.gz`, content: f.gz }]; } catch (e) {}
-  const mb = b => (b == null ? '?' : (b / 1048576).toFixed(1)); const s1 = await dbSize(env.DB), s2 = env.ARCHIVE ? await dbSize(env.ARCHIVE) : null;
-  const month = day.slice(0, 7), calls = +(await cfg(env, 'calls:' + month) || 0);
-  const L = [`WEEK ENDING ${fmtDay(day).toUpperCase()}`, ''];
-  for (const st of stocks) {
-    const m = JSON.parse(st.data), log = (m.learnLog || []).filter(x => x.date > from.slice(0, 10));
-    const first = log[0], last = log[log.length - 1];
-    L.push(`${m.name || st.path}`);
-    if (last) {
-      L.push(`- Readiness score: ${first && first !== last ? first.score + ' -> ' : ''}${last.score}/100 (day by day: ${log.map(x => x.score).join(', ')}).`);
-      L.push(`- Fair scored trades so far: ${last.closed || 0}${last.winRate != null ? `, win rate ${last.winRate}%` : ''}. Events in memory: ${last.events}. Lessons: ${last.lessons}.`);
-      if (last.parts) { const weak = [...last.parts].sort((a, b) => (a[1] / a[2]) - (b[1] / b[2]))[0]; if (weak) L.push(`- Weakest part now: ${weak[0]} (${weak[1]}/${weak[2]}).`); }
-    } else L.push('- No learning-diary entries this week.');
-    if (m.auto && m.auto.tuned && m.auto.tuned.at > from.slice(0, 10)) L.push(`- Changed its trade bar to ${m.auto.tuned.to}%: ${m.auto.tuned.why}`);
-    L.push('');
-  }
-  const ok = runs.filter(r => r.ok).length;
-  L.push(`HEALTH: ${ok} of ${runs.length} automatic runs finished this week. ${calls} Claude API calls this month.`);
-  L.push(`BACKUPS: ${days} days can be restored (every day's changes are kept forever, plus a full copy each week). Storage used: live ${mb(s1)} MB${s2 != null ? `, archive ${mb(s2)} MB` : ''} of 500 MB each.${(s1 || 0) > 400 * 1048576 || (s2 || 0) > 400 * 1048576 ? ' WARNING: a database is above 400 MB; ask Claude to add a new archive database, or upgrade to Workers Paid (10 GB).' : ''}`);
-  if (att) L.push('A full copy of all your data is attached to this email (a .json.gz file). Keep these emails: each one can rebuild the app in Setup, Backup.');
-  L.push('Paper trades only, not investment advice.');
-  const url = await cfg(env, 'app_url'); if (url) L.push('Open Deep Study: ' + url);
-  await sendEmail(env, `Deep Study: weekly summary - ${fmtDay(day)}`, L.join('\n'), att);
 }
 
 // The automatic runs happen inside a Durable Object, which gets 30 seconds of computing per run even on the free plan

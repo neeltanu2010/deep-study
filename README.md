@@ -150,11 +150,11 @@ The Worker runs the app's own code by itself (`src/app.gen.js` is generated from
 - **Budget guard:** Claude calls are counted per month (`calls:YYYY-MM` in `config`); above `max_calls_month` (default 1200) it skips extra research but keeps trading and learning.
 - **Exact prices:** 5 years of daily prices are refreshed every weekday; the AI price search is only a backup.
 - **Self-tuning:** a weekly walk-forward backtest; at most once a month the conviction bar may change, only if past data shows a clear gain (0.3%+ per trade over 15+ trades). Every change is emailed and logged.
-- **Weekly summary** email on Saturday nights: score trend, trades, weakest part, run health, backups and API use.
+- **One email a day (weekdays, after 4:04 pm): the master report.** Claude credit status at the top, readiness score and why it moved, price, what the cloud did today (last night's backup, the 8:41 run, the 4:04 run, API use), news, trades made and scored, scorecard vs simple rules, what it learned, how it will do better, and everything so far. If the after-close run cannot finish, the 11:47 pm job sends a short version instead. No other emails.
 
 ## Storage for years (nothing is deleted)
 - **Live database** (`deep-study-data`, binding `DB`): the current data, a `trash` table for anything removed, and `history`: every night the end-of-day version of every item that changed, compressed. History is never deleted, so the data as it was on **any past day** can be rebuilt (Setup → Backup → pick a day).
 - **Archive database** (`deep-study-archive`, binding `ARCHIVE`): a full compressed copy every week, never deleted.
-- **Email**: the Saturday summary has a full copy attached (`.json.gz`). Setup → Backup can restore from that file.
+- **Email**: every Friday the daily master email has a full copy attached (`.json.gz`). Setup → Backup can restore from that file.
 - Expected growth is about 100–150 MB a year in total, split over two databases of 500 MB each on the free plan, so 3+ years fit with room to spare. The weekly email shows storage used and warns above 400 MB.
 - Cloudflare's own D1 Time Travel adds point-in-time recovery for the last 7 days (30 on Workers Paid).

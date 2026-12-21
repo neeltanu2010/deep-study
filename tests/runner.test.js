@@ -45,7 +45,7 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   let runs = D1.raw.prepare('SELECT mode, ok FROM runs').all();
   ok(runs.length === 1 && runs[0].mode === 'close' && runs[0].ok === 1, 'the alarm ran the after-close job');
   ok(models.includes('claude-sonnet-9-9') && D1.raw.prepare("SELECT v FROM config WHERE k='model'").get().v === 'claude-sonnet-9-9', 'old model names retired: it found and saved the newest Sonnet by itself');
-  ok(mails.length === 1 && /daily update/.test(mails[0].subject), 'daily email sent');
+  ok(mails.length === 1 && /Deep Study daily report/.test(mails[0].subject), 'daily master email sent');
   await objs.close.r.alarm();
   ok(D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n === 1, 'an alarm with no job does nothing (no double runs)');
 
@@ -53,7 +53,7 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   at('2026-12-22T18:17:00Z'); p = null;
   await W.scheduled({ scheduledTime: Date.UTC(2026, 11, 22, 18, 17) }, env, { waitUntil: x => { p = x; } }); await p; await objs.nightly.r.alarm();
   ok(D1.raw.prepare('SELECT COUNT(*) n FROM history').get().n >= 1 && D1.raw.prepare('SELECT COUNT(*) n FROM full').get().n >= 1, 'nightly backup saved (day history + first full copy)');
-  ok(mails.length === 2 && /did not finish/.test(mails[1].subject) && /pre-market/.test(mails[1].text), 'nightly check warned that the 8:41 run did not finish');
+  ok(mails.length === 1, 'no extra email at night: the day already had its master email');
 
   // 3. next weekday the after-close run never happened: the nightly job runs it by itself
   at('2026-12-23T18:17:00Z');
@@ -64,8 +64,7 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   // 4. Saturday night: weekly summary
   at('2026-12-26T18:17:00Z'); const before = mails.length;
   await objs.nightly.r.fetch(new Request('https://runner/start?mode=nightly')); await objs.nightly.r.alarm();
-  const wk = mails.slice(before).find(m => /weekly summary/.test(m.subject));
-  ok(wk && /WEEK ENDING/.test(wk.text) && /HEALTH: \d+ of \d+ automatic runs/.test(wk.text), 'Saturday weekly summary email sent');
+  ok(mails.length === before, 'no email on Saturday (no weekly email any more)');
 
   // 4b. any past day can be rebuilt: change an item, then ask for the earlier day
   const getDay = async day => (await W.fetch(new Request('https://x.example/api/backups/' + day, { headers: { 'x-app-key': 'pw' } }), env)).json();
@@ -77,11 +76,27 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   ok(objs.backups, 'restores run inside the Durable Object');
   const list = await (await W.fetch(new Request('https://x.example/api/backups', { headers: { 'x-app-key': 'pw' } }), env)).json();
   ok(list.days.length >= 3 && list.days[0].day >= list.days[list.days.length - 1].day, 'backup list shows every restorable day, newest first (' + list.days.length + ')');
-  const wk2 = mails.find(m => /weekly summary/.test(m.subject));
-  ok(wk2 && wk2.attachments && /\.json\.gz$/.test(wk2.attachments[0].filename), 'weekly email carries a full backup file');
+  ok(mails[0].attachments && /\.json\.gz$/.test(mails[0].attachments[0].filename), 'the first master email carries a full backup file (then every Friday)');
+  ok(!mails.slice(1).some(m => m.attachments) || mails.filter(m => m.attachments).length <= 2, 'backup file attached at most once a week');
+  // 4c. Claude credit runs out: the master email says so at the top; when it works again, it says so too
+  retired = false; let broke = true;
+  const prevFetch = global.fetch;
+  global.fetch = async (u, o) => { if (broke && String(u).includes('/v1/messages')) return new Response(JSON.stringify({ error: { type: 'billing_error', message: 'Your credit balance is too low to access the Anthropic API.' } }), { status: 400 }); return prevFetch(u, o); };
+  at('2026-12-29T10:34:00Z'); let n0 = mails.length;
+  let rr = await (await W.fetch(new Request('https://x.example/api/run?mode=close', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
+  ok(rr.ok && mails.length === n0 + 1 && /credit has run out/.test(mails[n0].subject) && /CREDIT HAS RUN OUT/.test(mails[n0].text), 'credit ran out: one master email, with the warning at the top');
+  broke = false; at('2026-12-30T10:34:00Z'); n0 = mails.length;
+  rr = await (await W.fetch(new Request('https://x.example/api/run?mode=close', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
+  ok(mails.length === n0 + 1 && /working again/.test(mails[n0].text) && !/run out/.test(mails[n0].subject), 'credit back: the next master email says it works again');
+  // 4d. a day when the after-close run cannot run at all: the night job still sends that day's (short) master email
+  at('2026-12-31T18:17:00Z'); n0 = mails.length; const key = env.ANTHROPIC_API_KEY; env.ANTHROPIC_API_KEY = '';
+  await objs.nightly.r.fetch(new Request('https://runner/start?mode=nightly')); await objs.nightly.r.alarm();
+  env.ANTHROPIC_API_KEY = key;
+  ok(mails.length === n0 + 1 && /did not finish/.test(mails[n0].subject), 'run could not finish: exactly one short master email that night');
+  global.fetch = prevFetch;
   // 5. monthly AI budget reached: keeps trading, skips extra research
-  at('2026-12-28T10:34:00Z');
-  D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('max_calls_month','1'),('calls:2026-12','999')").run();
+  at('2027-01-04T10:34:00Z');
+  D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('max_calls_month','1'),('calls:2027-01','999')").run();
   const r = await (await W.fetch(new Request('https://x.example/api/run?mode=close', { method: 'POST', headers: { 'x-app-key': 'pw' } }), env)).json();
   ok(r.ok && r.report.notes.some(n => /budget/i.test(n)) && r.report.stocks[0].studied.length === 0, 'over the monthly AI budget: still runs, skips extra research');
   ok(objs['manual-close'], '"Run now" also runs inside the Durable Object');
