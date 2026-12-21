@@ -2,7 +2,7 @@
 // with a fake Claude API and a fake email service; checks saving, decisions, the email report, and CPU time.
 const fs = require('fs'), path = require('path'), os = require('os');
 const { DatabaseSync } = require('node:sqlite');
-let errors = []; const ok = (c, m) => { if (!c) { errors.push(m); console.log('FAIL', m); } else console.log('ok  ', m); };
+let errors = []; const num = v => (v == null || v === '' ? null : +v); const ok = (c, m) => { if (!c) { errors.push(m); console.log('FAIL', m); } else console.log('ok  ', m); };
 function fakeD1() {
   const db = new DatabaseSync(':memory:');
   const stmt = (sql, args = []) => ({ bind: (...a) => stmt(sql, a), run: async () => { db.prepare(sql).run(...args); return { success: true }; }, all: async () => ({ results: db.prepare(sql).all(...args).map(r => ({ ...r })) }), first: async () => { const r = db.prepare(sql).get(...args); return r ? { ...r } : null; }, _x: () => db.prepare(sql).run(...args) });
@@ -31,12 +31,28 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   } else put('stocks/BSE', { name: 'BSE Ltd', ticker: 'BSE', symbol: 'BSE', exchange: 'NSE', index: 'Nifty 50' });
   console.log('seeded docs:', seeded);
 
-  const calls = [], mails = [];
+  const calls = [], mails = [], yahoo = [];
   global.fetch = async (u, o) => {
     if (String(u).includes('api.resend.com')) { mails.push(JSON.parse(o.body)); return new Response(JSON.stringify({ id: 'm1' }), { status: 200 }); }
+    if (String(u).includes('finance.yahoo.com')) {
+      const base = Date.UTC(2022, 0, 3) / 1000, ts = [], close = []; let p = 1000, d = 0;
+      for (let i = 0; i < 1300; i++) { const t = base + (i + Math.floor(i / 5) * 2) * 86400; ts.push(t - 19800 + 9 * 3600); p *= 1 + Math.sin(i) * 0.01 + 0.001; close.push(+p.toFixed(2)); }
+      const k = (String(u).includes('NSEI') ? 25700 : 4317) / close[close.length - 1]; for (let i = 0; i < close.length; i++) close[i] = +(close[i] * k).toFixed(2);
+      yahoo.push(String(u));
+      return new Response(JSON.stringify({ chart: { result: [{ meta: { gmtoffset: 19800 }, timestamp: ts, indicators: { quote: [{ close }] } }] } }), { status: 200 });
+    }
     const b = JSON.parse(o.body); const p = JSON.stringify(b.messages); calls.push(p.slice(0, 80));
     let out = {};
-    if (/official daily closing prices/.test(p)) out = { stock: [{ date: D, close: 4400 }], index: [{ date: D, close: 26000 }] };
+    const note = '- ' + 'Fact with numbers for the task. '.repeat(6) + '\n- So what: it matters.';
+    if (/deep research dossier/.test(p)) out = { text: note, sources: ['https://example.com/d'] };
+    else if (/Study task:/.test(p)) out = { text: note, sources: ['https://example.com/n'] };
+    else if (/write an investment plan/.test(p)) out = { thesis: 'It is the second exchange and is gaining options share with high margins.', variant: 'The market thinks share gains will reverse, but fee parity and volumes say they hold for now.', kill: 'Options share below 20%; SEBI cuts weekly expiries; margins fall below 50%', premortem: 'SEBI cut expiries, NSE won back share, and the high valuation fell to a lower multiple as growth slowed.' };
+    else if (/bear, base and bull/.test(p)) out = { bear: 5, base: 15, bull: 25, text: note };
+    else if (/last 6 quarters/.test(p)) out = { kpis: [{ name: 'EBITDA margin (%)', values: [{ q: 'Q1 FY27', v: 60 }, { q: 'Q2 FY27', v: 62 }, { q: 'Q3 FY27', v: 64 }] }, { name: 'Equity cash ADTV (₹ cr)', values: [{ q: 'Q1 FY27', v: 9000 }, { q: 'Q2 FY27', v: 9500 }, { q: 'Q3 FY27', v: 9800 }] }] };
+    else if (/important past events/.test(p)) out = { events: [{ date: '2026-05-08', title: 'BSE Q4 FY26 results beat estimates on options revenue', category: 'results', surprise: 'positive', summary: 'Profit up 40%.' }, { date: '2026-02-06', title: 'BSE Q3 FY26 results miss on costs', category: 'results', surprise: 'negative', summary: 'Costs rose.' }] };
+    else if (/multiple-choice questions/.test(p)) out = { questions: [0, 1, 2, 3, 4].map(i => ({ q: 'Question ' + i, options: ['a', 'b', 'c', 'd'], answer: i % 4 })) };
+    else if (/Answer these questions using ONLY/.test(p)) out = { answers: [0, 1, 2, 3, 0] };
+    else if (/official daily closing prices/.test(p)) out = { stock: [{ date: D, close: 4400 }], index: [{ date: D, close: 26000 }] };
     else if (/latest news and updates/.test(p)) out = { items: [{ published: D, time: '18:30', headline: (global.HEADLINE || 'SEBI board clears new expiry rules'), category: 'sebi', summary: 'x', surprise: 'positive', expected: { dir: 'up', low: 2, high: 5, horizon: '1 week', conf: 'medium', why: 'x' }, threat: '', source: 'https://example.com/a' }] };
     else if (/current market expectations/.test(p)) out = { asOf: D, price: 4400, atmIv: 48, mood: 'optimistic', nextEvent: { name: 'Q3 results', date: '2027-01-30' } };
     else if (/scheduled events/.test(p)) out = { events: [{ date: '2027-01-30', name: 'Q3 results', category: 'results', why: 'x', confirmed: true }] };
@@ -62,6 +78,10 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   const main = JSON.parse(D1.raw.prepare("SELECT data FROM docs WHERE path='stocks/BSE'").get().data);
   ok(Array.isArray(main.learnLog) && main.learnLog.length >= 1 && main.learnLog.slice(-1)[0].date === D, 'learning diary has today');
   ok(mails.length === 0 && r.email && r.email.sent === false, 'no email until email is set up');
+  ok(yahoo.length === 2 && docs.includes('stocks/BSE/series/stock') && docs.includes('stocks/BSE/series/index'), 'price history imported for the stock and the index');
+  ok(s.studied && s.studied.length === 2, 'studied 2 things by itself: ' + (s.studied || []).join('; '));
+  ok(typeof main.learnLog.slice(-1)[0].score === 'number' && main.learnLog.slice(-1)[0].parts.length === 7, 'readiness score and its 7 parts saved in the learning diary (' + main.learnLog.slice(-1)[0].score + '/100)');
+  ok(/READINESS SCORE: \d+\/100/.test(r.report.email.text), 'email shows the readiness score');
   ok(r.report.email && /WHAT IT LEARNED TODAY/.test(r.report.email.text) && /HOW IT WILL DO BETTER TOMORROW/.test(r.report.email.text), 'report has the learning sections');
   console.log('\n----- report -----\n' + r.report.email.text + '\n------------------');
   // email set up -> sent
@@ -74,9 +94,16 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   r = await run('pre');
   ok(r.ok, 'pre-market run finished');
   ok(mails.length === 2 && /pre-market/.test(mails[1].subject), 'pre-market email sent because a decision was made');
+  // keep running: the study queue empties by itself
+  for (let i = 0; i < 25; i++) await run('pre');
+  const m2 = JSON.parse(D1.raw.prepare("SELECT data FROM docs WHERE path='stocks/BSE'").get().data);
+  const notes = Object.keys(m2.studyNotes || {}).length, dos = Object.keys(m2.dossier || {}).length;
+  ok(dos === 11 && notes >= 19 && m2.plan.kill && num(m2.rdcf.mine) === 15, `all study work done by itself: ${dos} dossier sections, ${notes} study notes, plan and growth view`);
+  ok((m2.quiz || []).some(q => q.by === 'app'), 'self-test quiz taken');
+  console.log('learning diary scores:', m2.learnLog.map(x => x.score).join(', '));
   // run log
   const runs = await (await W.fetch(new Request('https://x.example/api/runs', { headers: { 'x-app-key': 'pw' } }), env)).json();
-  ok(runs.runs.length === 3 && runs.runs.every(x => x.ok), 'run history kept (' + runs.runs.length + ')');
+  ok(runs.runs.length === 15 && runs.runs.every(x => x.ok), 'run history kept (last ' + runs.runs.length + ')');
   // scheduled: the right job by hour
   let p = null; const ctx = { waitUntil: x => { p = x; } };
   await W.scheduled({ scheduledTime: Date.UTC(2026, 11, 22, 18, 17) }, env, ctx); await p;

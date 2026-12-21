@@ -225,6 +225,42 @@ async function d1Db(env) {
   };
 }
 
+// Daily price history (about 5 years) for the stock and its index, so every event gets real 1-day, 1-week and 1-month moves.
+const INDEX_SYM = { 'nifty 50': '^NSEI', 'nifty': '^NSEI', 'bse sensex': '^BSESN', 'sensex': '^BSESN', 'nifty bank': '^NSEBANK' };
+async function yahooRows(sym) {
+  for (const host of ['query1', 'query2']) {
+    try {
+      const r = await fetch(`https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=5y&interval=1d`, { headers: { 'user-agent': 'Mozilla/5.0 (compatible; DeepStudy/1.0)', accept: 'application/json' } });
+      if (!r.ok) continue;
+      const d = await r.json(); const res = d && d.chart && d.chart.result && d.chart.result[0]; if (!res) continue;
+      const ts = res.timestamp || [], cl = (((res.indicators || {}).quote || [])[0] || {}).close || [], off = (res.meta && res.meta.gmtoffset) || 19800;
+      const map = new Map();
+      ts.forEach((t, i) => { const c = cl[i]; if (c != null && c > 0) map.set(new Date((t + off) * 1000).toISOString().slice(0, 10), +(+c).toFixed(2)); });
+      const rows = [...map].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      if (rows.length >= 100) return rows;
+    } catch (e) {}
+  }
+  return null;
+}
+async function importPrices(db) {
+  const out = [];
+  const stocks = (await db.collection('stocks').get()).docs;
+  for (const st of stocks) {
+    const m = st.data() || {}, id = st.id;
+    const have = Object.fromEntries((await db.collection('stocks/' + id + '/series').get()).docs.map(x => [x.id, x.data()]));
+    const fresh = k => have[k] && have[k].at && (Date.now() - Date.parse(have[k].at + 'T00:00:00Z')) < 6 * 864e5 && (have[k].rows || []).length > 200;
+    const jobs = [['stock', String(m.symbol || m.ticker || '').toUpperCase() + '.NS'], ['index', INDEX_SYM[String(m.index || 'Nifty 50').toLowerCase()] || '^NSEI']];
+    for (const [k, sym] of jobs) {
+      if (fresh(k) || sym === '.NS') continue;
+      const rows = await yahooRows(sym);
+      if (!rows) { out.push(`price history for ${sym} not available today`); continue; }
+      await db.doc(`stocks/${id}/series/${k}`).set({ id: k, rows, from: rows[0][0], to: rows[rows.length - 1][0], n: rows.length, at: indiaDay(), src: 'yahoo' });
+      out.push(`${rows.length} days of ${k === 'stock' ? m.name || id : sym} prices`);
+    }
+  }
+  return out;
+}
+
 const sgn = v => (v == null || !isFinite(v) ? '?' : (v > 0 ? '+' : '') + (+v).toFixed(2) + '%');
 const fmtDay = d => { if (!d) return ''; const [y, m, dd] = String(d).slice(0, 10).split('-'); return (+dd) + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][+m - 1] + ' ' + y; };
 const sitWord = s => (s === 'up' ? 'LONG (expects a rise)' : s === 'down' ? 'SHORT (expects a fall)' : 'STAND ASIDE (move too small to trade)');
@@ -262,12 +298,21 @@ function buildReport(rep, snapDays, appUrl) {
       if (v.verdict) L.push('- ' + v.verdict.text);
       L.push('');
       const t = s.learnToday || {}, b = s.learnBefore || {};
+      if (s.ready) {
+        const d = b.score != null ? s.ready.score - b.score : null;
+        L.push(`READINESS SCORE: ${s.ready.score}/100${d != null ? ` (${d >= 0 ? '+' : ''}${d} since ${fmtDay(b.date)})` : ''} - ${s.ready.level}`);
+        L.push('You are ready for a real trade only when this stays at 90+ for 10 trading days' + (s.ready.streak ? ` (now ${s.ready.streak} day${s.ready.streak > 1 ? 's' : ''} at 90+)` : '') + '.');
+        s.ready.parts.forEach(p => L.push(`- ${p.name}: ${p.pts}/${p.max}. ${p.how}`));
+        L.push('');
+      }
       L.push('WHAT IT LEARNED TODAY');
       const dE = (t.events || 0) - (b.events || 0);
       L.push(`- Its memory now holds ${t.events || 0} events with known price reactions${s.learnBefore ? ` (${dE >= 0 ? '+' : ''}${dE} since ${fmtDay(b.date)})` : ''}.`);
       if (t.err5 != null) L.push(`- Average miss of its 1-week forecasts: ${t.err5}%${b.err5 != null ? (t.err5 < b.err5 ? ` (better than ${b.err5}%)` : t.err5 > b.err5 ? ` (worse than ${b.err5}%; new events surprised it)` : ' (same as before)') : ''}.`);
       if (t.aiN >= 3) L.push(`- The AI's past forecasts were ${t.aiScale < 0.95 ? 'too big' : t.aiScale > 1.05 ? 'too small' : 'about right'}: it now multiplies them by ${t.aiScale}. AI got the direction right ${t.aiHit}% of the time (${t.aiN} fair forecasts).`);
       else L.push(`- It needs at least 3 fair AI forecasts with known results before it can correct the AI's size (has ${t.aiN || 0}).`);
+      if (s.studied && s.studied.length) L.push('- Studied by itself today: ' + s.studied.join('; ') + `. Study tasks done: ${s.mastery ? s.mastery.d + ' of ' + s.mastery.t : '?'}.`);
+      if (rep.prices && rep.prices.length) L.push('- Price history: ' + rep.prices.join('; ') + '.');
       s.newLessons.forEach(x => L.push(`- New lesson from a miss ("${x.headline}"): ${x.lesson}`));
       if (!s.newLessons.length) L.push('- No new lesson today (no new mistakes to study).');
       L.push('');
@@ -320,7 +365,10 @@ async function autoRun(env, mode, origin) {
       if (out.error) { const e = new Error(out.error); e.code = out.code; throw e; }
       return out;
     };
+    let prices = [];
+    if (mode === 'close') { try { prices = await importPrices(db); } catch (e) { prices = ['price history import failed']; } }
     rep = await runApp({ db, sample, mode });
+    rep.prices = prices;
     rep.saved = await db.commit();
     ok = 1;
     const opened = rep.stocks.reduce((n, s) => n + s.opened.length, 0);

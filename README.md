@@ -137,3 +137,8 @@ The Worker runs the app's own code by itself (`src/app.gen.js` is generated from
 
 ## App icon
 `public/icon.svg` and PNG sizes; `manifest.webmanifest` and an Apple touch icon, so "Add to Home Screen" on iPhone shows the Deep Study icon.
+
+## Study by itself, and the readiness score
+- Every weekday run also does 2-3 study jobs by itself (web research): the 11 dossier sections, the thesis / variant view / kill criteria / pre-mortem (never overwriting your own text), the growth view with bull, base and bear cases, KPI history, a note for every manual study task, past events for memory (walking back up to 4 years), and a weekly self-test quiz answered only from its own notes. Old notes are refreshed after 90 days.
+- On after-close runs the Worker imports about 5 years of daily prices for the stock and its index (weekly), so every event gets real 1-day, 1-week and 1-month moves.
+- **Readiness score (0-100)**, saved every day in the learning diary and drawn as a line in the Brain tab: proven trading edge 40, recent form 10, forecast skill 15, AI judgment 10, knowledge 10, memory 10, learning from mistakes 5. Most points need proven fair paper-trading results (50+ trades that clearly beat simple rules), so reading alone cannot reach 90. "Ready by its own test" = 90+ held for 10 trading days.
