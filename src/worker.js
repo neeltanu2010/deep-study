@@ -299,9 +299,12 @@ function buildReport(rep, snapDays, appUrl) {
       L.push('');
       const t = s.learnToday || {}, b = s.learnBefore || {};
       if (s.ready) {
-        const d = b.score != null ? s.ready.score - b.score : null;
-        L.push(`READINESS SCORE: ${s.ready.score}/100${d != null ? ` (${d >= 0 ? '+' : ''}${d} since ${fmtDay(b.date)})` : ''} - ${s.ready.level}`);
-        L.push('You are ready for a real trade only when this stays at 90+ for 10 trading days' + (s.ready.streak ? ` (now ${s.ready.streak} day${s.ready.streak > 1 ? 's' : ''} at 90+)` : '') + '.');
+        const pv = s.ready.prev, d = pv && pv.score != null ? +(s.ready.score - pv.score).toFixed(1) : null;
+        L.push(`READINESS SCORE (cumulative): ${s.ready.score}/100${d != null ? ` (${d >= 0 ? '+' : ''}${d} since ${fmtDay(pv.date)})` : ''} - ${s.ready.level}`);
+        L.push(`Today's measured score: ${s.ready.raw}/100. Each day the cumulative score moves a quarter of the way toward it, so it builds up over time and falls when results get worse.`);
+        if (s.ready.moves && s.ready.moves.length) L.push('Why it moved: ' + s.ready.moves.slice(0, 4).map(m => `${m.name} ${m.d > 0 ? '+' : ''}${m.d}`).join(', ') + '.');
+        L.push('You are ready for a real trade only when it stays at 90+ for 10 trading days' + (s.ready.streak ? ` (now ${s.ready.streak} day${s.ready.streak > 1 ? 's' : ''} at 90+)` : '') + '.');
+        L.push("Today's measured score, part by part:");
         s.ready.parts.forEach(p => L.push(`- ${p.name}: ${p.pts}/${p.max}. ${p.how}`));
         L.push('');
       }

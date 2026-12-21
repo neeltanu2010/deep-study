@@ -399,7 +399,7 @@ function renderTop(){const sel=$('#stockSel');sel.innerHTML=Object.values(ST.sto
   const px=lr&&(!ls||!ls.asOf||lr[0]>=ls.asOf)?` · <b>${money(lr[1],m)}</b> <span class="sm">(close ${fmtD(lr[0])})</span>`:ls&&num(ls.price)!=null?` · <b>${money(ls.price,m)}</b> <span class="sm">(${fmtD(ls.asOf||ls.at)})</span>`:'';
   tb.innerHTML=`<h1>${esc(m.name)}</h1><p class="sub">${code}${m.sector?' · '+esc(m.sector):''}${px}${ls&&ls.mood?` · crowd mood <b>${esc(ls.mood)}</b>`:''}</p>`}
 function renderStats(){const s=cur(),el=$('#stats');if(!s){el.innerHTML='';return}const ls=liveStats(s),b=brain(s),bt=s.main.bt;
-  const items=[['Events in memory',s.events.length],['Live paper win rate',ls.rate==null?'—':ls.rate+'%'],['Backtest win rate',bt&&bt.traded?Math.round(bt.wins/bt.traded*100)+'%':'—'],['Brain error',b.mae!=null?'±'+b.mae.toFixed(1)+'%':'—'],['Mastery',mastery(s).pct+'%'],['Readiness score',readyScore(s).score+'/100']];
+  const items=[['Events in memory',s.events.length],['Live paper win rate',ls.rate==null?'—':ls.rate+'%'],['Backtest win rate',bt&&bt.traded?Math.round(bt.wins/bt.traded*100)+'%':'—'],['Brain error',b.mae!=null?'±'+b.mae.toFixed(1)+'%':'—'],['Mastery',mastery(s).pct+'%'],['Readiness score',readyView(s).score+'/100']];
   el.innerHTML=items.map(([k,v])=>`<div><b>${esc(v)}</b><span>${esc(k)}</span></div>`).join('')}
 function shortTitle(e){return String(e.title||catName(e.category)).split(/[,.:;—–]/)[0].slice(0,26)}
 function drawHero(){const svg=$('#hero'),note=$('#heroNote'),s=cur();$('#rng').style.display=s?'flex':'none';
@@ -758,7 +758,7 @@ function learnStats(s){const b=brain(s),cal=aiCal(s),live=liveStats(s),vs=baseli
   const top=Object.entries(b.W[5]||{}).filter(([k])=>k!=='bias'&&(b.N[k]||0)>=2).sort((a,c)=>Math.abs(c[1])-Math.abs(a[1])).slice(0,5).map(([k,v])=>[cueName(k),r(v)]);
   const fair=s.news.filter(n=>!n.hs&&usable(n.actual));
   return{date:today(),events:b.n,err1:r(b.maeH&&b.maeH[1]),err5:r(b.maeH&&b.maeH[5]),aiN:cal.n,aiScale:r(cal.k),aiHit:cal.rate,fairNews:fair.length,
-    closed:live.closed,winRate:live.rate,avg:r(vs.app.avg),verdict:vs.verdict.code,score:readyScore(s).score,parts:readyScore(s).parts.map(p=>[p.name,p.pts,p.max]),mistakes:s.news.filter(n=>n.mistake).length,lessons:s.news.filter(n=>len(n.lesson)).length+s.events.filter(e=>len(e.lesson)&&!e.fromNews).length,top}}
+    closed:live.closed,winRate:live.rate,avg:r(vs.app.avg),verdict:vs.verdict.code,...(()=>{const v=readyView(s);return{score:v.score,raw:v.raw,parts:v.parts.map(p=>[p.name,p.pts,p.max])}})(),mistakes:s.news.filter(n=>n.mistake).length,lessons:s.news.filter(n=>len(n.lesson)).length+s.events.filter(e=>len(e.lesson)&&!e.fromNews).length,top}}
 function recordLearning(s){const m=s.main;if(!s.events.length&&!s.news.length)return;const x=learnStats(s);const a=m.learnLog;const last=a[a.length-1];
   if(last&&last.date===x.date){if(JSON.stringify(last)===JSON.stringify(x))return;a[a.length-1]=x}else a.push(x);if(a.length>1500)a.splice(0,a.length-1500);mark(pathMain(m.id))}
 function learnHTML(s){const a=(s.main.learnLog||[]).slice(-10).reverse();if(!a.length)return '';const f=v=>v==null?'—':v;
@@ -963,17 +963,24 @@ function readyScore(s){const cl=x=>Math.max(0,Math.min(1,isFinite(x)?x:0));const
   add('Memory of past events',10,b.n/80,b.n<80?`${b.n} events with known price reactions. Full points at 80.`:'Full.');
   const mis=s.news.filter(x=>x.mistake),cov=mis.filter(x=>len(x.lesson)).length;
   add('Learning from mistakes',5,cl(mis.length/5)*(mis.length?cov/mis.length:0),mis.length?`${cov} of ${mis.length} mistakes studied with a lesson.`:'No mistakes scored yet.');
-  const score=Math.round(parts.reduce((p,x)=>p+x.pts,0));
-  const log=s.main.learnLog||[];let streak=0;for(let i=log.length-1;i>=0;i--){if((log[i].score??0)>=90)streak++;else break}
+  const score=+parts.reduce((p,x)=>p+x.pts,0).toFixed(1);
+  return{score,parts,trades:n}}
+/* The readiness score is CUMULATIVE: each day it moves a quarter of the way from yesterday's score toward
+   today's measured score. Good days push it up, bad days pull it down, and one day can never swing it much. */
+const STEP=0.25;
+function readyView(s){const r=readyScore(s),log=s.main.learnLog||[],prev=log.filter(x=>x.date<today()).slice(-1)[0];
+  const score=prev&&prev.score!=null?+(prev.score+STEP*(r.score-prev.score)).toFixed(1):r.score;
+  let streak=score>=90?1:0;if(streak)for(let i=log.length-1;i>=0;i--){if(log[i].date===today())continue;if((log[i].score??0)>=90)streak++;else break}
   const level=score>=90?(streak>=10?'Ready by its own test':'90+ reached; must hold for 10 trading days'):score>=75?'Nearly ready':score>=50?'Promising, not proven':score>=25?'Learning':'Early learning';
-  return{score,parts,level,streak,trades:n}}
-function readyHTML(s){const r=readyScore(s),log=s.main.learnLog||[],prev=log.filter(x=>x.date<today()).slice(-1)[0];const d=prev&&prev.score!=null?r.score-prev.score:null;
-  return `<h2>Readiness score</h2><div class="btns" style="gap:18px;align-items:center"><div style="font-size:54px;font-weight:700;line-height:1">${r.score}<span class="mute" style="font-size:20px">/100</span></div><div><p><b>${esc(r.level)}</b>${d!=null?` · <span class="${cls(d)}">${d>0?'+':''}${d} since ${fmtD(prev.date)}</span>`:''}</p><p class="sm mute">You are ready for a real trade only when this stays at 90 or more for 10 trading days. Most points come from proven paper-trading results, so reading alone can never reach 90.</p></div></div>
+  const moves=prev&&Array.isArray(prev.parts)?r.parts.map(p=>{const o=prev.parts.find(x=>x[0]===p.name);return{name:p.name,d:+(p.pts-(o?o[1]:0)).toFixed(1)}}).filter(x=>Math.abs(x.d)>=0.1).sort((a,b)=>Math.abs(b.d)-Math.abs(a.d)):[];
+  return{score,raw:r.score,parts:r.parts,level,streak,moves,prev:prev?{date:prev.date,score:prev.score}:null,trades:r.trades}}
+function readyHTML(s){const r=readyView(s),d=r.prev&&r.prev.score!=null?+(r.score-r.prev.score).toFixed(1):null;
+  return `<h2>Readiness score</h2><div class="btns" style="gap:18px;align-items:center"><div style="font-size:54px;font-weight:700;line-height:1">${r.score}<span class="mute" style="font-size:20px">/100</span></div><div><p><b>${esc(r.level)}</b>${d!=null?` · <span class="${cls(d)}">${d>0?'+':''}${d} since ${fmtD(r.prev.date)}</span>`:''}</p><p class="sm mute">Cumulative: every day it moves a quarter of the way toward today's measured score (${r.raw}/100), so it builds up over time and falls when results get worse. You are ready for a real trade only when it stays at 90 or more for 10 trading days.</p>${r.moves.length?`<p class="sm">Why it moved: ${r.moves.slice(0,4).map(m=>`${esc(m.name)} <span class="${cls(m.d)}">${m.d>0?'+':''}${m.d}</span>`).join(' · ')}</p>`:''}</div></div>
   <svg class="ch" id="scoreCh" height="180"></svg><p class="sm mute" id="scoreNote"></p>
-  <div style="overflow-x:auto"><table class="tw"><tr><th>Part</th><th>Points</th><th>How it rises</th></tr>${r.parts.map(p=>`<tr><td>${esc(p.name)}</td><td><b>${p.pts}</b> / ${p.max}</td><td class="sm">${esc(p.how)}</td></tr>`).join('')}</table></div>`}
+  <div style="overflow-x:auto"><p class="sm mute">Today's measured score, part by part:</p><table class="tw"><tr><th>Part</th><th>Points</th><th>How it rises</th></tr>${r.parts.map(p=>`<tr><td>${esc(p.name)}</td><td><b>${p.pts}</b> / ${p.max}</td><td class="sm">${esc(p.how)}</td></tr>`).join('')}</table></div>`}
 function drawScore(){const s=cur();if(!s)return;const log=(s.main.learnLog||[]).filter(x=>x.score!=null);
-  lineChart($('#scoreCh'),[{pts:log.map(x=>x.score),cls:'l1'}],{y0:0,y1:100,ref:90,x0:log[0]?fmtD(log[0].date):'',x1:log.length?fmtD(log[log.length-1].date):'',empty:'The line draws from the second day. Today: '+readyScore(s).score+'/100'});
-  const n=$('#scoreNote');if(n)n.textContent=log.length>1?`${log.length} days · started at ${log[0].score} · now ${log[log.length-1].score} · dashed line = 90 (ready)`:''}
+  lineChart($('#scoreCh'),[{pts:log.map(x=>x.score),cls:'l1'},{pts:log.map(x=>x.raw??x.score),cls:'l2'}],{y0:0,y1:100,ref:90,x0:log[0]?fmtD(log[0].date):'',x1:log.length?fmtD(log[log.length-1].date):'',empty:'The line draws from the second day. Today: '+readyView(s).score+'/100'});
+  const n=$('#scoreNote');if(n)n.textContent=log.length>1?`${log.length} days · started at ${log[0].score} · now ${log[log.length-1].score} · solid = cumulative score, second line = each day's measured score, dashed = 90 (ready)`:''}
 
 /* ---------- the app studies by itself: one web-research job at a time (used by the automatic runs) ---------- */
 const manualTasks=()=>MODS.flatMap(([mod,tasks])=>tasks.filter(t=>!t[2]).map(([id,label])=>({id,label,mod})));
@@ -1034,7 +1041,7 @@ async function autoRun(mode){const rep={mode,at:new Date().toISOString(),day:tod
       resolveDecisions(s)}
     const studied=await autoStudy(s,mode==='pre'?3:2,rep);
     processPending(s);recordLearning(s);
-    const lq=lastQuote(s),rs=readyScore(s);
+    const lq=lastQuote(s),rs=readyView(s);
     rep.stocks.push({id:s.main.id,name:s.main.name,
       close:lq?{date:lq.id,close:num(lq.close),idx:num(lq.idx),prev:lastQ&&lastQ.id!==lq.id?{date:lastQ.id,close:num(lastQ.close),idx:num(lastQ.idx)}:null}:null,
       newNews:s.news.filter(n=>!newsBefore.has(n.id)).map(n=>({headline:n.headline,date:n.date,category:n.category,surprise:n.surprise,expected:n.expected,threat:n.threat,source:n.source,hs:!!n.hs})),
@@ -1042,7 +1049,7 @@ async function autoRun(mode){const rep={mode,at:new Date().toISOString(),day:tod
       scored:s.trades.filter(t=>t.auto&&t.status==='closed'&&!closedBefore.has(t.id)).map(t=>({date:t.date,headline:t.headline,sit:t.sit,move:t.move,raw:t.raw,vsIndex:!!t.vsIndex,pnl:t.pnl,win:t.win,counted:counted(t),optRet:t.optRet})),
       newLessons:s.news.filter(n=>len(n.lesson)&&!lessonsBefore.has(n.id)).map(n=>({headline:n.headline,lesson:n.lesson,why:n.postmortem||''})),
       allLessons:[...new Set([...s.news.filter(n=>len(n.lesson)).map(n=>n.lesson),...s.events.filter(e=>len(e.lesson)&&!e.fromNews).map(e=>e.lesson)])].slice(-5),
-      studied,ready:{score:rs.score,level:rs.level,streak:rs.streak,parts:rs.parts},mastery:mastery(s),
+      studied,ready:{score:rs.score,raw:rs.raw,level:rs.level,streak:rs.streak,parts:rs.parts,moves:rs.moves,prev:rs.prev},mastery:mastery(s),
       live:liveStats(s),vs:baselines(s),learnToday:(s.main.learnLog||[]).slice(-1)[0]||null,learnBefore:(s.main.learnLog||[]).filter(x=>x.date<today()).slice(-1)[0]||null,
       open:s.trades.filter(t=>t.auto&&t.status==='open').length,events:s.events.length,news:s.news.length,
       next:(s.main.calendar||[]).filter(e=>e.date>=today()).slice(0,3)})}

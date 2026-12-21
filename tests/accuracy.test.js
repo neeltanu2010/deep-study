@@ -42,4 +42,8 @@ const gapQ=quotes.filter((q,i)=>i<=10||i>=25);
 const f3={'stocks':wr('s3',[['BSE',main]]),'stocks/BSE/news':wr('n3',n3),'stocks/BSE/trades':wr('t3',[[ 'tg',{auto:true,newsId:'guess',date:days[10],at:days[9],made:days[9]+'T12:00:00Z',status:'open',sit:'up',hz:'1w',thr:0.5,late:false}]]),'stocks/BSE/quotes':wr('q3',gapQ)};
 const s3=run(days[35]+'T10:34:00Z',f3,'o3');const b3=JSON.parse(fs.readFileSync(path.join(tmp,'o3','backup-after.json'))).stocks.BSE;
 ok(b3.trades.find(t=>t.id==='tg').status==='open','a guessed outcome or a price gap is never scored');
+// readiness score is cumulative: day 2 moves a quarter of the way from day 1 toward day 2's measured score
+{const lg=b2.main.learnLog||[];const d1=lg.find(x=>x.date===D),d2=lg[lg.length-1];
+ ok(d1&&d2&&d2.date>D&&typeof d2.raw==='number','learning diary has a line for each day ('+lg.map(x=>x.date+':'+x.score+'/'+x.raw).join(' ')+')');
+ ok(d1&&d2&&Math.abs(d2.score-(d1.score+0.25*(d2.raw-d1.score)))<0.11,'cumulative score = yesterday + a quarter of the gap to today\'s measured score');}
 console.log('\nERRORS:',errors.length);process.exit(errors.length?1:0);

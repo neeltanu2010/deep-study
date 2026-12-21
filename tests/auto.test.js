@@ -81,7 +81,7 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   ok(yahoo.length === 2 && docs.includes('stocks/BSE/series/stock') && docs.includes('stocks/BSE/series/index'), 'price history imported for the stock and the index');
   ok(s.studied && s.studied.length === 2, 'studied 2 things by itself: ' + (s.studied || []).join('; '));
   ok(typeof main.learnLog.slice(-1)[0].score === 'number' && main.learnLog.slice(-1)[0].parts.length === 7, 'readiness score and its 7 parts saved in the learning diary (' + main.learnLog.slice(-1)[0].score + '/100)');
-  ok(/READINESS SCORE: \d+\/100/.test(r.report.email.text), 'email shows the readiness score');
+  ok(/READINESS SCORE \(cumulative\): [\d.]+\/100/.test(r.report.email.text), 'email shows the cumulative readiness score');
   ok(r.report.email && /WHAT IT LEARNED TODAY/.test(r.report.email.text) && /HOW IT WILL DO BETTER TOMORROW/.test(r.report.email.text), 'report has the learning sections');
   console.log('\n----- report -----\n' + r.report.email.text + '\n------------------');
   // email set up -> sent
