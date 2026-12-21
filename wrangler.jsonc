@@ -6,5 +6,13 @@
     "directory": "./public",
     "binding": "ASSETS",
     "run_worker_first": ["/api/*"]
-  }
+  },
+  // Permanent cloud storage: live data + one backup per day, never deleted.
+  "d1_databases": [
+    { "binding": "DB", "database_name": "deep-study-data", "database_id": "bbee1aca-52d5-49af-be51-d25a7ffdbd69" }
+  ],
+  // Daily backup at 18:17 UTC = 23:47 India time.
+  "triggers": { "crons": ["17 18 * * *"] },
+  // Keep any variables added in the Cloudflare dashboard when GitHub builds deploy.
+  "keep_vars": true
 }

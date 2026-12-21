@@ -108,4 +108,20 @@ A research and paper-trading tool, not investment advice. AI answers and AI-foun
 
 _Deploy note: Cloudflare builds this repo with `npx wrangler deploy` (see wrangler.jsonc)._
 
-<!-- redeploy 2026-12-21-1842 to pick up secrets -->
+
+## Permanent cloud storage (Cloudflare copy)
+The Cloudflare site saves everything in a D1 database (`deep-study-data`, binding `DB`), not only on the phone.
+- `POST /api/db` — the app's documents (same paths as the Claude app's database). Needs the `APP_PASSWORD`.
+- Deleted documents are moved to a `trash` table, never thrown away.
+- Every night at 23:47 India time (cron) a full backup of the day is saved in the `snaps` table. Old backups are never deleted. Setup → Backup lists them, with Restore, Download and Back up now.
+- `/api/status` shows `key`, `password` and `store` separately, to find setup problems quickly.
+- `keep_vars: true` stops GitHub builds from removing dashboard variables. Put the API key in as a **Secret**.
+
+## Accuracy rules
+- A paper decision counts only if it was made before the market could react (before 9:15 am India time on the news's reaction day), and only one decision counts per reaction day.
+- The reaction day is the day the news came out if before 3:30 pm on a trading day, else the next trading day.
+- The AI must judge surprise and expected impact without looking at the price reaction; items found after the reaction started are flagged (`hs`) and their AI view is not used to learn or calibrate.
+- Learning and scoring use the same measure: the move against the index when the index close is known (over exactly the same days), else the plain move. A 0.1% cost is taken off every trade, and 2% spreads off simulated option legs.
+- One horizon end to end (default 1 week). Estimated (unconfirmed) price reactions are kept as notes, never used. Single-day price spikes of 25%+ are left out, AI prices 20%+ away from the last close are refused, gaps don't count as a day, and imported price files are adjusted for bonus/split.
+- The brain makes a single learning pass while it has fewer than 30 events, and never uses 1-week or 1-month results that were not known yet.
+- A pre-market scheduled run (8:41 am weekdays) finds overnight news so decisions are made before the open.
