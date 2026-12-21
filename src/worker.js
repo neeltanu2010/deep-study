@@ -493,7 +493,7 @@ const sitWord = s => (s === 'up' ? 'LONG (expects a rise)' : s === 'down' ? 'SHO
 const pctTxt = v => (v == null ? '-' : v + '%');
 const listNews = (L, arr) => arr.forEach(n => { const e = n.expected || {}; L.push(`- ${n.headline}\n  Market reacts on ${fmtDay(n.date)}. AI expects ${e.dir || '?'} ${e.low != null ? sgn(e.low) + ' to ' + sgn(e.high) : ''} over ${e.horizon || '1 week'} (${e.conf || '?'} confidence).${n.threat ? '\n  WARNING (your kill criteria): ' + n.threat : ''}${n.hs ? '\n  Found after the market could react: not used to judge the AI.' : ''}`); });
 const listTrades = (L, arr) => arr.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)}, expected ${sgn(t.v)}${t.strat ? ', option idea: ' + t.strat : ''}.${t.counted ? '' : ' (Not counted: made after the market could react, or a second trade for the same day.)'}`));
-const stepName = { prices: 'closing prices (AI search)', news: 'news search', outcome: 'price reaction looked up', lesson: 'mistake studied, lesson written', expectations: 'market expectations and option IV', calendar: 'events calendar', macro: 'macro map', backtest: 'walk-forward backtest' };
+const stepName = { prices: 'closing prices (AI search)', news: 'news search', outcome: 'price reaction looked up', 'what moved the price': 'cause of a big day looked up', lesson: 'mistake studied, lesson written', expectations: 'market expectations and option IV', calendar: 'events calendar', macro: 'macro map', backtest: 'walk-forward backtest' };
 
 // THE daily master email: everything the app did today and everything so far, in one place.
 function buildMaster(rep, ctx) {

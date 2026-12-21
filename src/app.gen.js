@@ -213,11 +213,38 @@ function rowsFor(s,k){const base=(s.series[k]&&Array.isArray(s.series[k].rows))?
 const lastQuote=s=>[...s.quotes].filter(q=>num(q.close)!=null).sort((a,b)=>String(b.id).localeCompare(String(a.id)))[0]||null;
 function seriesCovers(s,date){const rs=rowsFor(s,'stock');return !!(rs&&rs.length>2&&date>rs[0][0]&&date<=rs[rs.length-1][0])}
 
+/* ---------- one day's move is shared by that day's news ----------
+   Several items can fall on one day but there is only one price move. Repeated news counts once, and the move is split by how
+   important each item looked BEFORE the move (kind of news, surprise, expected size). For big days the AI also reads what the
+   press said caused the move (causesJob); that share replaces the rule, and an unexplained part is taught to nobody. */
+const nums=t=>new Set(String(t||'').match(/\d+(?:[.,]\d+)*/g)||[]);
+function sameNews(a,b,ca,cb){const A=words(a),B=words(b);if(A.size<3||B.size<3)return String(a).toLowerCase()===String(b).toLowerCase();let i=0;A.forEach(w=>{if(B.has(w))i++});const in_=i/Math.min(A.size,B.size),sm=i/(A.size+B.size-i),x=nums(a),y=nums(b);let k=0;x.forEach(z=>{if(y.has(z))k++});
+  return sm>=0.45||in_>=0.6&&Math.min(A.size,B.size)>=4||(ca===cb&&(in_>=0.5||ca==='results'&&(in_>=0.3||k>=2)))||(k>=2&&in_>=0.35)}
+const WGT={results:5,guidance:4,sebi:4,regulatory:3,policy:3,surveillance:3,corporate:3,share:3,volumes:3,order:2,capex:2,payout:2,promoter:2,block:2,rating:2,governance:2,index:2,sector:1.5,rbi:1.5,inflation:1,crude:1,currency:1,flows:1.5,global:1.5,geopolitics:1.5,product:1,mgmt:0.7,other:1.5};
+function weightOf(x){const lo=x.expected?x.expected.low:x.expLow,hi=x.expected?x.expected.high:x.expHigh,mid=lo!=null&&hi!=null?Math.abs((+lo+ +hi)/2):null;return(WGT[x.category]||1.5)*((x.surprise||'neutral')==='neutral'?0.4:1)*(mid==null?1:0.5+Math.min(mid,6)/2)}
+let SHC={};
+function dayShares(s){const m=s.main,key=EVV+'|'+s.events.length+'|'+Object.keys(m.causes||{}).length,c=SHC[m.id];if(c&&c.key===key)return c;const by={},sh=new Map(),top=new Map();s.events.forEach(e=>{if(e.date)(by[e.date]=by[e.date]||[]).push(e)});
+  Object.entries(by).forEach(([d,a])=>{const keep=[];[...a].sort((x,y)=>weightOf(y)-weightOf(x)).forEach(e=>{if(keep.some(k=>sameNews(k.title,e.title,k.category,e.category)))sh.set(e.id,0);else keep.push(e)});if(keep.length)top.set(d,keep[0].id);
+    const cs=(m.causes||{})[d],W=keep.reduce((t,e)=>t+weightOf(e),0);keep.forEach(e=>{const q=cs&&cs.ids&&num(cs.ids[e.id]);sh.set(e.id,q!=null?clamp(q,0,1):weightOf(e)/W)});
+    if(cs){const T=keep.reduce((t,e)=>t+sh.get(e.id),0);if(T>1)keep.forEach(e=>sh.set(e.id,sh.get(e.id)/T))}});
+  return SHC[m.id]={key,sh,top}}
+const shareOf=(s,e)=>{const v=dayShares(s).sh.get(e.id);return v==null?1:v};
+const mvS=(s,e,h)=>{const v=mv(e,h);return v==null?null:v*shareOf(s,e)};
+const mainNews=(s,n)=>{if(!n.eventId)return true;const v=dayShares(s).sh.get(n.eventId);return v==null||v>=0.5};
+// a side item is not "wrong" because something else moved the price that day
+function clearSideMistakes(s){let k=0;s.news.forEach(n=>{if(n.mistake&&!len(n.lesson)&&!mainNews(s,n)){n.mistake=false;n.mistakeWhy='';n.side=true;const e=s.events.find(x=>x.id===n.eventId);if(e&&e.mistake){e.mistake=false;mark(pathItem(s.main.id,'events',e.id))}mark(pathItem(s.main.id,'news',n.id));k++}});return k}
+function causeDays(s){const by={},m=s.main;s.events.forEach(e=>{if(e.date&&shareOf(s,e)>0&&mv(e,1)!=null&&!(m.causes||{})[e.date])(by[e.date]=by[e.date]||[]).push(e)});return Object.entries(by).filter(([d,a])=>Math.abs(mv(a[0],1))>=3&&(a.length>1||weightOf(a[0])<1)).map(([d,a])=>({d,a:[...a].sort((x,y)=>weightOf(y)-weightOf(x))})).sort((x,y)=>x.d<y.d?1:-1)}
+async function causesJob(s,j){const m=s.main,v=mv(j.a[0],1);const r=await ai(`${who(m)} moved ${pct(v)} on ${j.d} (against its index where known). Search the web for what the press and analysts said caused that day's move. Split the move among these items, and give the rest to "other" if something else caused it or nobody knows. Routine items usually get 0.
+${j.a.map((e,i)=>`${i+1}. ${e.title}`).join('\n')}
+${ONLYJSON} {"shares":[{"i":1,"share":0.7}],"other":0.3,"cause":"one short sentence"}
+All shares and "other" add up to 1.`,{web:true});const a=r.data&&Array.isArray(r.data.shares)?r.data.shares:null;if(!a)throw new Error('no answer on what moved the price');const ids={};j.a.forEach((e,i)=>{const x=a.find(z=>num(z&&z.i)===i+1);ids[e.id]=x&&num(x.share)!=null?clamp(num(x.share),0,1):0});
+  m.causes=m.causes||{};m.causes[j.d]={ids,cause:String(r.data.cause||'').slice(0,240),at:today()};EVV++;mark(pathMain(m.id));return j.d}
+
 /* ---------- learning: patterns, brain (Rescorla-Wagner), calibration ---------- */
-function pattern(s,cat,surp,excl,cutoff){const ev=s.events.filter(e=>e.category===cat&&(!surp||(e.surprise||'neutral')===surp)&&e.id!==excl&&(!cutoff||(e.date||'')<cutoff));
-  const v=h=>ev.map(e=>mv(e,h)).filter(x=>x!=null);const v1=v(1);const last=[...ev].sort(byDate).pop();
+function pattern(s,cat,surp,excl,cutoff){const ev=s.events.filter(e=>e.category===cat&&(!surp||(e.surprise||'neutral')===surp)&&e.id!==excl&&(!cutoff||(e.date||'')<cutoff)&&shareOf(s,e)>0);
+  const v=h=>ev.map(e=>mvS(s,e,h)).filter(x=>x!=null);const v1=v(1);const last=[...ev].sort(byDate).pop();
   return{n:ev.length,n1:v1.length,a1:mean(v1),a5:mean(v(5)),a20:mean(v(20)),up:v1.filter(x=>x>0).length,adj:ev.some(e=>e.a1!=null),last,lessons:ev.map(e=>e.lesson).filter(Boolean)}}
-function allPatterns(s){const map={};s.events.forEach(e=>{const k=(e.category||'other')+'|'+(e.surprise||'neutral');(map[k]=map[k]||0,map[k]++)});return Object.keys(map).map(k=>{const [c,su]=k.split('|');return{cat:c,surp:su,...pattern(s,c,su)}}).sort((a,b)=>b.n-a.n)}
+function allPatterns(s){const map={};s.events.filter(e=>shareOf(s,e)>0).forEach(e=>{const k=(e.category||'other')+'|'+(e.surprise||'neutral');(map[k]=map[k]||0,map[k]++)});return Object.keys(map).map(k=>{const [c,su]=k.split('|');return{cat:c,surp:su,...pattern(s,c,su)}}).sort((a,b)=>b.n-a.n)}
 function cuesOf(x,noAI){const su=x.surprise||'neutral',c=['bias','cat:'+(x.category||'other'),'surp:'+su,'cs:'+(x.category||'other')+'|'+su,'grp:'+catGroup(x.category)];
   const cx=x.ctx||{};if(cx.mood)c.push('mood:'+cx.mood);if(cx.macro)c.push('macro:'+cx.macro);
   if(x.pre20!=null&&isFinite(x.pre20))c.push('run:'+(x.pre20>5?'hot':x.pre20<-5?'cold':'flat'));
@@ -231,18 +258,18 @@ const SAL={bias:0.4};
 function rwStep(W,c,y,a){const sal=c.map(k=>SAL[k]??1),ss=sal.reduce((x,z)=>x+z,0);const p=c.reduce((t,k)=>t+(W[k]||0),0);const err=clamp(y,-25,25)-p;c.forEach((k,i)=>{W[k]=(W[k]||0)+a*sal[i]/ss*err});return p}
 let BCM=new Map(),BCV='';
 function brain(s,cutoff){const ver=s.main.id+':'+EVV+':'+s.events.length;if(BCV!==ver){BCM=new Map();BCV=ver}const ck=cutoff||'';if(BCM.has(ck))return BCM.get(ck);
-  const ev=s.events.filter(e=>e.date&&mv(e,1)!=null&&(!cutoff||e.date<cutoff)).sort(byDate);const W={1:{},5:{},20:{}},N={},log=[],eh={1:[],5:[],20:[]};
+  const ev=s.events.filter(e=>e.date&&mv(e,1)!=null&&(!cutoff||e.date<cutoff)&&shareOf(s,e)>0).sort(byDate);const W={1:{},5:{},20:{}},N={},log=[],eh={1:[],5:[],20:[]};
   const known=(e,h)=>!cutoff||addDays(e.date,HZ[HKEY[h]].cal)<cutoff; // the 1-week / 1-month result must have been known before the cutoff
   const EP=ev.length<30?1:2; // a single pass is the true Rescorla-Wagner model; extra passes over a small sample only learn noise
-  for(let ep=0;ep<EP;ep++){const a=0.35/(1+ep*0.7);for(const e of ev){const c=cuesOf(e);for(const h of [1,5,20]){const y=mv(e,h);if(y==null||!known(e,h))continue;const p=rwStep(W[h],c,y,a);if(ep===0){eh[h].push(y-p);if(h===1)log.push({id:e.id,date:e.date,title:e.title,pred:p,actual:y,err:y-p})}}if(ep===0)c.forEach(k=>N[k]=(N[k]||0)+1)}}
-  const half=log.slice(Math.floor(log.length/2));const maeH={},zeroH={},nH={};[1,5,20].forEach(h=>{const x=eh[h].slice(Math.floor(eh[h].length/2));maeH[h]=x.length?mean(x.map(Math.abs)):null;nH[h]=eh[h].length;const ys=ev.filter(e=>mv(e,h)!=null&&known(e,h)).map(e=>Math.abs(mv(e,h)));const yh=ys.slice(Math.floor(ys.length/2));zeroH[h]=yh.length?mean(yh):null});
+  for(let ep=0;ep<EP;ep++){const a=0.35/(1+ep*0.7);for(const e of ev){const c=cuesOf(e);for(const h of [1,5,20]){const y=mvS(s,e,h);if(y==null||!known(e,h))continue;const p=rwStep(W[h],c,y,a);if(ep===0){eh[h].push(y-p);if(h===1)log.push({id:e.id,date:e.date,title:e.title,pred:p,actual:y,err:y-p})}}if(ep===0)c.forEach(k=>N[k]=(N[k]||0)+1)}}
+  const half=log.slice(Math.floor(log.length/2));const maeH={},zeroH={},nH={};[1,5,20].forEach(h=>{const x=eh[h].slice(Math.floor(eh[h].length/2));maeH[h]=x.length?mean(x.map(Math.abs)):null;nH[h]=eh[h].length;const ys=ev.filter(e=>mv(e,h)!=null&&known(e,h)).map(e=>Math.abs(mvS(s,e,h)));const yh=ys.slice(Math.floor(ys.length/2));zeroH[h]=yh.length?mean(yh):null});
   const b={W,N,log,n:ev.length,mae:half.length?mean(half.map(x=>Math.abs(x.err))):null,maeH,zeroH,nH,zero:half.length?mean(half.map(x=>Math.abs(x.actual))):null};BCM.set(ck,b);return b}
 function predict(s,x,cutoff){const b=brain(s,cutoff);const c=cuesOf(x);const sum=h=>c.reduce((t,k)=>t+(b.W[h][k]||0),0);const known=c.filter(k=>k!=='bias'&&(b.N[k]||0)>=2).length;
   const contrib=c.map(k=>[k,b.W[1][k]||0]).filter(z=>Math.abs(z[1])>0.05).sort((p,q)=>Math.abs(q[1])-Math.abs(p[1]));
   return{p1:sum(1),p5:sum(5),p20:sum(20),known,conf:b.n<5?'still learning':known>=3&&b.n>=15?'high':known>=2?'medium':'low',contrib,n:b.n}}
 const dirOf=v=>v>1?'up':v<-1?'down':'flat';
 function actFor(n,rel){const a=n.actual;if(!a)return null;const d=HZ[validHz(n.expected&&n.expected.horizon)].d;const v=rel?mvA(a,d):a['m'+d];return v!=null&&isFinite(v)?v:null}
-function aiCal(s,cutoff){const d=s.news.filter(n=>!n.hs&&usable(n.actual)&&(!cutoff||addDays(n.date,HZ[validHz(n.expected&&n.expected.horizon)].cal)<cutoff)&&actFor(n,true)!=null&&n.expected&&n.expected.low!=null&&n.expected.high!=null);let sap=0,spp=0;
+function aiCal(s,cutoff){const d=s.news.filter(n=>!n.hs&&mainNews(s,n)&&usable(n.actual)&&(!cutoff||addDays(n.date,HZ[validHz(n.expected&&n.expected.horizon)].cal)<cutoff)&&actFor(n,true)!=null&&n.expected&&n.expected.low!=null&&n.expected.high!=null);let sap=0,spp=0;
   d.forEach(n=>{const p=(n.expected.low+n.expected.high)/2;sap+=actFor(n,true)*p;spp+=p*p});
   const hits=d.filter(n=>dirOf(actFor(n,true))===n.expected.dir).length;let k=spp>0&&d.length>=3?clamp(sap/spp,0.2,2):1;
   // the same AI makes the forecasts on the practice stocks: with 10+ of those, a short own record leans on them
@@ -256,7 +283,7 @@ function blended(s,x,excl,cutoff,hz){const parts=[];const H=HZ[hz]?hz:'1d',hd=HZ
 function recall(s,x,exclIds){const c=new Set(cuesOf(x).filter(k=>k!=='bias'));const ex=new Set(exclIds||[]);
   const pool=[...s.events.filter(e=>e.lesson&&!ex.has(e.id)).map(e=>({t:e.title,date:e.date,lesson:e.lesson,cues:cuesOf(e),mistake:!!e.mistake})),...s.news.filter(n=>n.lesson&&!n.eventId&&!ex.has(n.id)).map(n=>({t:n.headline,date:n.date,lesson:n.lesson,cues:cuesOf(n),mistake:!!n.mistake}))];
   return pool.map(p=>{const pc=p.cues.filter(k=>k!=='bias');const inter=pc.filter(k=>c.has(k)).length;const uni=new Set([...pc,...c]).size;return{...p,sim:uni?inter/uni:0}}).filter(p=>p.sim>=0.34).sort((a,b)=>(b.sim-a.sim)||((b.mistake?1:0)-(a.mistake?1:0))).slice(0,2)}
-function insights(s){const out=[];const ev=s.events;const pats=allPatterns(s).filter(p=>p.n1>=2);
+function insights(s){const out=[];const ev=s.events.filter(e=>shareOf(s,e)>=0.5);const pats=allPatterns(s).filter(p=>p.n1>=2);
   if(pats.length){const top=[...pats].sort((a,b)=>Math.abs(b.a1)-Math.abs(a.a1))[0];out.push(`Strongest pattern: when <b>${esc(catName(top.cat))}</b> comes out <b>${esc((SURP[top.surp]||'').toLowerCase())}</b>, the stock moved <b class="${cls(top.a1)}">${pct(top.a1)}</b> the next day on average (${top.n1} times, it rose ${top.up}).`)}
   const vals=(arr,h)=>arr.map(e=>mv(e,h)).filter(x=>x!=null);const pos=ev.filter(e=>e.surprise==='positive'),neg=ev.filter(e=>e.surprise==='negative');
   const p1=mean(vals(pos,1)),p20=mean(vals(pos,20)),n1=mean(vals(neg,1));
@@ -269,8 +296,8 @@ function insights(s){const out=[];const ev=s.events;const pats=allPatterns(s).fi
   if(best)out.push(`Most sensitive macro trigger so far: <b>${esc(catName(best[0]))}</b> (average move ±${mean(best[1]).toFixed(1)}%).`);
   const band=num(s.main.band);if(band){const hit=ev.filter(e=>e.m1!=null&&Math.abs(e.m1)>=band-0.3);if(hit.length)out.push(`${hit.length} event${hit.length>1?'s':''} hit the ${band}% circuit on the first day. On such days you may not be able to buy or sell, and the move often carries into the next day.`)}
   return out}
-const resultsMove=s=>{const r=s.events.filter(e=>e.category==='results').map(e=>mv(e,1)).filter(x=>x!=null);return r.length>=2?mean(r.map(Math.abs)):null};
-const driftOf=s=>{const v=(arr,h)=>arr.map(e=>mv(e,h)).filter(x=>x!=null);const pos=s.events.filter(e=>e.surprise==='positive'),neg=s.events.filter(e=>e.surprise==='negative');const pu=v(pos,20).length>=3?mean(v(pos,20))-mean(v(pos,1)):0,pd=v(neg,20).length>=3?mean(v(neg,20))-mean(v(neg,1)):0;return{up:pu,down:pd}};
+const resultsMove=s=>{const r=s.events.filter(e=>e.category==='results'&&shareOf(s,e)>=0.5).map(e=>mv(e,1)).filter(x=>x!=null);return r.length>=2?mean(r.map(Math.abs)):null};
+const driftOf=s=>{const v=(arr,h)=>arr.map(e=>mv(e,h)).filter(x=>x!=null);const E=s.events.filter(e=>shareOf(s,e)>=0.5),pos=E.filter(e=>e.surprise==='positive'),neg=E.filter(e=>e.surprise==='negative');const pu=v(pos,20).length>=3?mean(v(pos,20))-mean(v(pos,1)):0,pd=v(neg,20).length>=3?mean(v(neg,20))-mean(v(neg,1)):0;return{up:pu,down:pd}};
 
 /* ---------- options maths ---------- */
 function ncdf(x){const t=1/(1+0.2316419*Math.abs(x)),d=0.3989423*Math.exp(-x*x/2);const p=d*t*(0.3193815+t*(-0.3565638+t*(1.781478+t*(-1.821256+t*1.330274))));return x>0?1-p:p}
@@ -351,15 +378,15 @@ function resolveDecisions(s){let k=0;s.trades.filter(t=>t.auto&&t.status==='open
   t.status='closed';t.closed=today();mark(pathItem(s.main.id,'trades',t.id));k++});if(k)toast(k+' paper decision'+(k>1?'s':'')+' scored');return k}
 /* Walk-forward backtest. It forecasts the SAME holding period it trades (like the live decisions), and it learns from an
    event only once that event's holding-period result was known (no look-ahead when events are close together). */
-function backtest(s){const m=s.main,thr=num(m.auto.thr)??1.5,h=HZ[m.auto.hz]||HZ['1w'];const ev=s.events.filter(e=>e.date&&mv(e,1)!=null).sort(byDate);
+function backtest(s){const m=s.main,thr=num(m.auto.thr)??1.5,h=HZ[m.auto.hz]||HZ['1w'];const top=dayShares(s).top,ev=s.events.filter(e=>e.date&&mv(e,1)!=null&&shareOf(s,e)>0).sort(byDate);
   const W={},seen=[],known=[];const rows=[];const cfs={up:[],down:[]};let errA=[],qi=0;
   for(const e of ev){
-    while(qi<seen.length&&addDays(seen[qi].date,h.cal)<e.date){const x=seen[qi++],y=mv(x,h.d);if(y==null)continue;const cx=cuesOf(x,true);errA.push(Math.abs(y-cx.reduce((t,k)=>t+(W[k]||0),0)));rwStep(W,cx,y,0.3);known.push(x)}
-    const c=cuesOf(e,true);const pB=c.reduce((t,k)=>t+(W[k]||0),0);const prior=known.filter(x=>x.category===e.category&&(x.surprise||'neutral')===(e.surprise||'neutral'));const pv=prior.map(x=>mv(x,h.d)).filter(z=>z!=null);
+    while(qi<seen.length&&addDays(seen[qi].date,h.cal)<e.date){const x=seen[qi++],y=mvS(s,x,h.d);if(y==null)continue;const cx=cuesOf(x,true);errA.push(Math.abs(y-cx.reduce((t,k)=>t+(W[k]||0),0)));rwStep(W,cx,y,0.3);known.push(x)}
+    const c=cuesOf(e,true);const pB=c.reduce((t,k)=>t+(W[k]||0),0);const prior=known.filter(x=>x.category===e.category&&(x.surprise||'neutral')===(e.surprise||'neutral'));const pv=prior.map(x=>mvS(s,x,h.d)).filter(z=>z!=null);
     const parts=[];if(known.length>=3)parts.push({name:'Brain',v:pB,w:1/((mean(errA.slice(-10))??3)+1)});if(pv.length>=2)parts.push({name:'History',v:mean(pv),w:1/4});
     let v=null;if(parts.length){const sw=parts.reduce((t,p)=>t+p.w,0);v=parts.reduce((t,p)=>t+p.w*p.v,0)/sw}
     const mH=mv(e,h.d)??null,m1=mv(e,1);
-    if(v!=null&&mH!=null){const sit=situation(v,Math.abs(v),thr);const dir=sit==='up'?1:sit==='down'?-1:0;const cf={};SIM_KEYS.forEach(k=>{const r=simStrat(k,m1,mH,h.d,{iv:num(m.auto.iv)||35,crush:num(m.auto.crush)??30});if(r!=null)cf[k]=+r.toFixed(1)});
+    if(v!=null&&mH!=null&&top.get(e.date)===e.id){ /* one trade per day, on the item that looked most important beforehand */ const sit=situation(v,Math.abs(v),thr);const dir=sit==='up'?1:sit==='down'?-1:0;const cf={};SIM_KEYS.forEach(k=>{const r=simStrat(k,m1,mH,h.d,{iv:num(m.auto.iv)||35,crush:num(m.auto.crush)??30});if(r!=null)cf[k]=+r.toFixed(1)});
       if(sit!=='skip')cfs[sit].push(cf);const cst=dir?(num(m.auto.cost)??0.1):0;rows.push({date:e.date,title:String(e.title||'').slice(0,80),category:e.category,v:+v.toFixed(2),sit,move:+mH.toFixed(2),pnl:+(dir*mH-cst).toFixed(2),win:sit==='skip'?Math.abs(mH)<thr:dir*mH-cst>0,bestK:Object.entries(cf).filter(z=>STRATS[z[0]].dir===sit).sort((a,b)=>b[1]-a[1])[0]?.[0]||null})}
     seen.push(e)}
   const traded=rows.filter(r=>r.sit!=='skip');return{at:today(),n:ev.length,rows:rows.slice(-200),traded:traded.length,wins:traded.filter(r=>r.win).length,pnl:traded.reduce((t,r)=>t+r.pnl,0),cf:{up:cfs.up.slice(-120),down:cfs.down.slice(-120)},thr,hz:m.auto.hz}}
@@ -554,7 +581,7 @@ function renderMemory(){const v=$('#v-memory'),s=cur();if(!s){v.innerHTML='';ret
   <div class="btns"><button class="btn pri" data-act="evadd">Add event</button><select id="bfY" aria-label="Years of history" style="width:auto"><option value="3">3 years</option><option value="5" selected>5 years</option><option value="10">10 years</option></select><button class="btn" data-act="backfill">Build history with AI</button>${rowsFor(s,'stock').length?'<button class="btn ghost" data-act="recompute">Re-measure moves from prices</button>':''}</div>
   <div class="filters"><input id="evQ" placeholder="Search events and lessons" value="${esc(UI.evQ)}" aria-label="Search events"><select id="evCat" aria-label="Filter by type"><option value="">All types</option>${CATS.map(c=>`<option value="${c[0]}"${UI.evCat===c[0]?' selected':''}>${esc(c[1])}</option>`).join('')}</select><select id="evS" aria-label="Filter by surprise"><option value="">Any surprise</option>${Object.entries(SURP).map(([k,l])=>`<option value="${k}"${UI.evS===k?' selected':''}>${l}</option>`).join('')}</select></div>
   <div id="evList">${evList(list)}</div>`}
-function evList(list){return list.length?list.slice(0,300).map(e=>`<div class="ev"><div class="evd">${fmtD(e.date)}</div><div><div class="nmeta">${chip(e.category)}${surpS(e.surprise)}<span class="tag">${e.src==='csv'?'Exact, from prices':e.src==='ai'?'AI estimate, verify':e.src==='manual'?'Entered by you':'No move yet'}</span>${e.mistake?'<span class="tag dn">Wrong call</span>':''}</div><b>${esc(e.title)}</b>${e.summary?`<p class="sm">${esc(e.summary)}</p>`:''}<div class="mvs">1d <b class="${cls(mv(e,1))}">${pct(mv(e,1))}</b> · 1w <b class="${cls(mv(e,5))}">${pct(mv(e,5))}</b> · 1m <b class="${cls(mv(e,20))}">${pct(mv(e,20))}</b>${e.pre20!=null?` · run-up before ${pct(e.pre20)}`:''}${e.a1!=null?' <span class="mute">(vs index)</span>':''}</div>${e.est||e.act?`<div class="sm">Results: expected ${esc(e.est||'—')} · actual ${esc(e.act||'—')}${surprisePct(e)!=null?` · surprise ${pct(surprisePct(e))}`:''}</div>`:''}${e.lesson?`<div class="lesson">${esc(e.lesson)}</div>`:''}${e.source?`<a class="src" href="${esc(e.source)}" target="_blank" rel="noopener">${esc(host(e.source))}</a>`:''}</div><button class="btn s ghost" data-act="evedit" data-id="${esc(e.id)}">Edit</button></div>`).join(''):'<p class="mute">No events match.</p>'}
+function evList(list){return list.length?list.slice(0,300).map(e=>`<div class="ev"><div class="evd">${fmtD(e.date)}</div><div><div class="nmeta">${chip(e.category)}${surpS(e.surprise)}<span class="tag">${e.src==='csv'?'Exact, from prices':e.src==='ai'?'AI estimate, verify':e.src==='manual'?'Entered by you':'No move yet'}</span>${e.mistake?'<span class="tag dn">Wrong call</span>':''}</div><b>${esc(e.title)}</b>${e.summary?`<p class="sm">${esc(e.summary)}</p>`:''}<div class="mvs">1d <b class="${cls(mv(e,1))}">${pct(mv(e,1))}</b> · 1w <b class="${cls(mv(e,5))}">${pct(mv(e,5))}</b> · 1m <b class="${cls(mv(e,20))}">${pct(mv(e,20))}</b>${e.pre20!=null?` · run-up before ${pct(e.pre20)}`:''}${e.a1!=null?' <span class="mute">(vs index)</span>':''}${(()=>{const c=cur(),q=c?shareOf(c,e):1;return q===0?' · <span class="mute">repeat of another item, not learned twice</span>':q<0.995?` · <span class="mute">learns ${Math.round(q*100)}% of the move</span>`:''})()}</div>${e.est||e.act?`<div class="sm">Results: expected ${esc(e.est||'—')} · actual ${esc(e.act||'—')}${surprisePct(e)!=null?` · surprise ${pct(surprisePct(e))}`:''}</div>`:''}${e.lesson?`<div class="lesson">${esc(e.lesson)}</div>`:''}${e.source?`<a class="src" href="${esc(e.source)}" target="_blank" rel="noopener">${esc(host(e.source))}</a>`:''}</div><button class="btn s ghost" data-act="evedit" data-id="${esc(e.id)}">Edit</button></div>`).join(''):'<p class="mute">No events match.</p>'}
 const surprisePct=e=>{const a=num(e.act),b=num(e.est);return a!=null&&b?(a/b-1)*100:null};
 
 /* ---------- Options lab ---------- */
@@ -727,15 +754,15 @@ ${ONLYJSON}
 low and high are signed percent moves of the share price over the horizon, for example -6 and -2 for a fall. Up to 8 items. Use easy English.`;
   const r=await ai(prompt,{web:true,status:st});const items=r.data&&Array.isArray(r.data.items)?r.data.items:null;if(!items)throw new Error('Could not read the news reply. Please try again.');
   const added=addNews(s,items,r);m.newsAt=new Date().toISOString();mark(pathMain(m.id));processPending(s);return added}
-function addNews(s,items,r){const m=s.main;const norm=t=>String(t).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,60);let added=0;const ls=latestSnap(s);const fetchedAt=new Date().toISOString();
+function addNews(s,items,r){const m=s.main;const norm=t=>String(t).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,60);let added=0;const fresh=[],ls=latestSnap(s);const fetchedAt=new Date().toISOString();
   for(const it of items.slice(0,10)){const h=String(it.headline||'').trim();if(!h)continue;const pub0=parseDate(it.published||it.date),pub=pub0&&pub0<=today()?pub0:today();const rd=reactionDay(pub,pub0&&pub0<=today()?it.time:'')||today();
-    if(s.news.some(n=>{const dd=Math.abs(daysBetween(n.date||rd,rd));return (norm(n.headline)===norm(h)&&dd<=30)||(simText(n.headline,h)>=0.6&&dd<=10)||(simText(n.headline,h)>=0.35&&dd<=2&&n.category===validCat(it.category))}))continue;const ex=it.expected||{};
+    if(s.news.some(n=>{const dd=Math.abs(daysBetween(n.date||rd,rd));return (norm(n.headline)===norm(h)&&dd<=30)||(simText(n.headline,h)>=0.6&&dd<=10)||(simText(n.headline,h)>=0.35&&dd<=2&&n.category===validCat(it.category))||(dd<=2&&sameNews(n.headline,h,n.category,validCat(it.category)))}))continue;const ex=it.expected||{};
     let lo=num(ex.low),hi=num(ex.high);if(lo!=null&&hi!=null&&lo>hi){const t=lo;lo=hi;hi=t}
     const n={id:uid(),fetched:today(),fetchedAt,hs:Date.parse(fetchedAt)>=reactStart(rd),date:rd,published:pub0&&pub0<=today()?pub0:'',headline:h.slice(0,240),category:validCat(it.category),summary:String(it.summary||'').slice(0,800),surprise:validSurp(it.surprise),expectedBefore:String(it.expectedBefore||'').slice(0,400),
       expected:{dir:validDir(ex.dir),low:lo,high:hi,horizon:String(ex.horizon||'1 week').slice(0,20),conf:String(ex.conf||'').slice(0,10),why:String(ex.why||'').slice(0,300)},actualSoFar:'',threat:String(it.threat||'').slice(0,300),source:safeUrl(it.source)||(r.sources[0]&&r.sources[0].url)||'',status:'new',ctx:{mood:ls&&ls.mood||'',macro:macroRegime(m)}};
     n.brainP=brain(s,n.date).n>=3?+predict(s,n,n.date).p1.toFixed(2):null;
-    s.news.unshift(n);mark(pathItem(m.id,'news',n.id));if(m.auto.on!==false)openDecision(s,n);added++}
-  return added}
+    s.news.unshift(n);mark(pathItem(m.id,'news',n.id));fresh.push(n);added++}
+  if(m.auto.on!==false)fresh.sort((a,b)=>weightOf(b)-weightOf(a)).forEach(n=>openDecision(s,n));return added}
 async function fetchSnap(st){const s=cur();const m=s.main;const prompt=`You are an equity analyst tracking market expectations. Today is ${today()}.
 Search the web for the current market expectations for ${who(m)}: latest share price${isBSE(m)?' on BSE':''} and valuation, analyst consensus estimates, target prices, ratings, management guidance, recent estimate revisions, the options-implied move and the at-the-money implied volatility (atmIv, in %) if the stock has options, and what the current price seems to assume.
 ${ONLYJSON} Use null when you cannot find a number. Consensus money values are strings with units (for example "₹4,210 cr").
@@ -788,7 +815,7 @@ function processPending(s){if(!s)return 0;const m=s.main;let k=0;
   s.news.forEach(n=>{if(n.status==='dismissed')return;let ch=false;if(n.hs==null&&n.date){const f=n.fetchedAt?Date.parse(n.fetchedAt):Date.parse((n.fetched||today())+'T16:00:00+05:30');n.hs=f>=reactStart(n.date);ch=true}if(!n.ctx||typeof n.ctx!=='object'){const ls=latestSnap(s);n.ctx={mood:ls&&ls.mood||'',macro:macroRegime(m)};ch=true}
     if(n.brainP==null&&brain(s,n.date).n>=3){n.brainP=+predict(s,n,n.date).p1.toFixed(2);ch=true}if(ch)mark(pathItem(m.id,'news',n.id));
     if(m.auto.on!==false&&!s.trades.some(t=>t.auto&&t.newsId===n.id)&&daysBetween(n.fetched||n.date,today())<=30){if(openDecision(s,n))k++}});
-  k+=refreshOutcomes(s);k+=resolveDecisions(s);return k}
+  k+=refreshOutcomes(s);k+=clearSideMistakes(s);k+=resolveDecisions(s);return k}
 function processAll(){let k=0;Object.values(ST.stocks).forEach(s=>{try{k+=processPending(s);if(!s.main.peer)recordLearning(s)}catch(e){console.error(e)}});if(k)renderAll();return k}
 /* ---------- learning diary: one line per day of what the app knows, so progress can be compared day by day ---------- */
 function learnStats(s){const b=brain(s),cal=aiCal(s),live=liveStats(s),vs=baselines(s),r=v=>v==null||!isFinite(v)?null:+(+v).toFixed(2);
@@ -1151,7 +1178,7 @@ function researchText(s){const m=s.main,d=k=>String(m.dossier[k]?.text||'').repl
   Object.values(m.studyNotes||{}).forEach(n=>{const w=String(n&&n.text||'').match(/So what:\s*([^\n]+)/i);if(w)L.push('Finding: '+w[1].trim().slice(0,200))});return L.length?`My own research on this stock (background to judge how important the news is; some may be old, so check facts):\n${L.join('\n').slice(0,5000)}\n`:''}
 const playText=s=>{const a=s.main.playbooks.filter(p=>p.result).slice(-4);return a.length?`Your earlier playbooks and what really happened (learn from them, and set the ranges accordingly):\n${a.map(p=>`- ${p.name} ${p.date}: ${p.cases.map(c=>`${c.k} ${c.low} to ${c.high}%`).join(', ')}; result was ${p.result.surprise||'unknown'}, next day ${p.result.m1}% (${p.result.k?'matched the '+p.result.k+' case':'outside all three cases'}${p.implied?`; options priced in ${p.implied}%`:''})`).join('\n')}\n`:''};
 function learnLinks(s){const c=sureScale(),r=redTrust(s),pl=s.main.playbooks.filter(p=>p.result).length,cal=aiCal(s),notes=researchText(s)?1:0,les=pickLessons(s).length,peerL=Object.values(ST.stocks).filter(x=>x.main.peer).flatMap(x=>x.news).filter(n=>len(n.lesson)).length;
-  return[['Research notes help judge news',!!notes,notes?'in use':'waiting for study notes'],['Lessons from mistakes',les>0,les?les+' in use':'none yet'],['Lessons from practice stocks',peerL>0,peerL?peerL+' learned':'none yet'],['Forecast size corrected',cal.k!==1,cal.k!==1?'now ×'+cal.k.toFixed(2):'needs 3 results'],['"How sure" corrected',c.n>=LINK.calN,c.n>=LINK.calN?'now ×'+c.k:`${c.n} of ${LINK.calN} trades`],['Red team can cut bets',r.on,r.on?'earned':r.n<LINK.redN?`${r.n} of ${LINK.redN} trades`:'not better than the app'],['Past playbooks improve the next',pl>0,pl?pl+' in use':'after the first result'],['Option choice learns from real prices',realStats(s).n>0,realStats(s).n+' results']]}
+  return[['One day\'s move shared by its news',true,(()=>{const v=[...dayShares(s).sh.values()];return v.filter(x=>x===0).length+' repeats left out'})()],['Research notes help judge news',!!notes,notes?'in use':'waiting for study notes'],['Lessons from mistakes',les>0,les?les+' in use':'none yet'],['Lessons from practice stocks',peerL>0,peerL?peerL+' learned':'none yet'],['Forecast size corrected',cal.k!==1,cal.k!==1?'now ×'+cal.k.toFixed(2):'needs 3 results'],['"How sure" corrected',c.n>=LINK.calN,c.n>=LINK.calN?'now ×'+c.k:`${c.n} of ${LINK.calN} trades`],['Red team can cut bets',r.on,r.on?'earned':r.n<LINK.redN?`${r.n} of ${LINK.redN} trades`:'not better than the app'],['Past playbooks improve the next',pl>0,pl?pl+' in use':'after the first result'],['Option choice learns from real prices',realStats(s).n>0,realStats(s).n+' results']]}
 function linksHTML(s){return s.main.peer?'':`<h2>What feeds the learning</h2><p class="mute sm">Each result changes the next forecast or bet. Some links switch on only after enough proof, so the app does not learn from luck.</p>${learnLinks(s).map(([t,on,d])=>`<div class="gate"><span class="${on?'ok':'mute'}">${on?'✓':'…'}</span><span>${esc(t)}</span><span class="sm mute">${esc(d)}</span></div>`).join('')}`}
 /* ---------- cumulative win rate: every fair trade since the start, wins and losses ---------- */
 function winRates(s){const w=a=>({n:a.length,win:a.filter(x=>x>0).length}),b=w(fairClosed(s).map(t=>t.pnl)),pc=practice(),p={n:pc.n,win:pc.list.reduce((a,x)=>a+x.win,0)},o=w(s.trades.filter(t=>counted(t)&&t.real&&t.real.ret!=null).map(t=>t.real.ret)),r=rehearsals(s);
@@ -1206,7 +1233,7 @@ async function studyJob(s,j){const m=s.main,W=`Search the web for current facts.
     if(!k)throw new Error('no KPI values found');mark(pathMain(m.id));return}
   if(j.kind==='hist'){const to=m.histTo||today(),from=addDays(to,-365);const known=s.events.slice(-40).map(e=>'- '+e.date+' '+String(e.title||'').slice(0,80)).join('\n');
     const r=await ai(`List up to 8 important past events between ${from} and ${to} that moved, or could have moved, the share price of ${who(m)}: quarterly results (did profit beat or miss what analysts expected?), SEBI rules on F&O and expiry days, its fee changes, market-share news versus NSE, big index or regulatory changes, analyst moves. Search the web.\n${known?`Already in memory (skip these):\n${known}\n`:''}For each event, "date" is the first trading day the market could react. Judge "surprise" from what was expected before the news (consensus, guidance), NOT from how the price moved afterwards.\n${ONLYJSON} {"events":[{"date":"YYYY-MM-DD","title":"","category":"one of: ${CATS.map(c=>c[0]).join(', ')}","surprise":"positive | neutral | negative","summary":"1-2 sentences with numbers","source":"https://..."}]}`,{web:true});
-    let k=0;((r.data&&r.data.events)||[]).slice(0,10).forEach(x=>{const d=parseDate(x&&x.date),t=String(x&&x.title||'').trim();if(!d||!t||d<from||d>to)return;if(s.events.some(e=>Math.abs(daysBetween(e.date||d,d))<=3&&simText(e.title,t)>=0.4))return;
+    let k=0;((r.data&&r.data.events)||[]).slice(0,10).forEach(x=>{const d=parseDate(x&&x.date),t=String(x&&x.title||'').trim();if(!d||!t||d<from||d>to)return;if(s.events.some(e=>Math.abs(daysBetween(e.date||d,d))<=3&&(simText(e.title,t)>=0.4||sameNews(e.title,t,e.category,validCat(x.category)))))return;
       const e={id:uid(),date:d,title:t.slice(0,200),category:validCat(x.category),surprise:validSurp(x.surprise),summary:String(x.summary||'').slice(0,500),source:safeUrl(x.source)||'',hist:true,hs:true,src:'',ctx:{}};if(seriesCovers(s,d))applyMoves(s,e);s.events.push(e);mark(pathItem(m.id,'events',e.id));k++});
     m.histTo=from;m.histAt=today();if(daysBetween(from,today())>365*4)m.histDone=true;mark(pathMain(m.id));EVV++;return}
   if(j.kind==='quiz'){const r=await ai(`Write 5 hard multiple-choice questions about ${who(m)} that a serious analyst must know: business, numbers, competition, regulation, valuation and risks. Search the web so every answer is a current fact.\n${ONLYJSON} {"questions":[{"q":"","options":["","","",""],"answer":0}]}`,{web:true});
@@ -1250,6 +1277,8 @@ async function autoRun(mode){const rep={mode,at:new Date().toISOString(),day:tod
     if(mode==='close'){
       const left=s.news.filter(n=>!n.actual&&n.status!=='dismissed'&&daysBetween(n.date||today(),today())>=4&&!seriesCovers(s,n.date)).sort(byDate).slice(0,2);
       for(const n of left)if(timeLeft())await step('outcome',()=>aiOutcome(s,n,()=>{}));
+      if(!low)for(const j of causeDays(s).slice(0,2))if(timeLeft())await step('what moved the price',()=>causesJob(s,j));
+      clearSideMistakes(s);
       const pm=s.news.filter(n=>n.mistake&&!len(n.lesson)&&n.status!=='dismissed').slice(0,2);
       for(const n of pm)if(timeLeft())await step('lesson',()=>postMortem(s,n,()=>{}));
       const dow=new Date(Date.parse(today()+'T12:00:00Z')).getUTCDay();const old=x=>!x||daysBetween(String(x).slice(0,10),today())>=6;

@@ -181,3 +181,6 @@ Data jobs can be started by the owner by writing `options` or `feeds` to config 
 
 ## Learning links
 Every result feeds the next forecast or bet: study notes and the best-chosen lessons (5 newest, the biggest miss of each other kind of news, 3 from practice stocks) go into the news step; practice mistakes get lessons (one per day); past playbooks go into the next one; the "how sure" number is corrected after 20 scored trades; the red team may halve a bet only after 20 trades on which it was the better judge. The fund tests, scoring and simple-rules comparison are never changed by the app.
+
+## One day's move is shared
+Repeated news counts once, and a day's price move is split among that day's items by how important each looked beforehand. For moves of 3%+ the after-close run looks up what the press said caused it (`main.causes`) and uses those shares; an unexplained part teaches nobody. Items that did not drive the day are not marked as mistakes. Nothing is deleted: repeats stay visible in Memory with a note. The backtest makes one trade per day.
