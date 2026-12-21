@@ -54,6 +54,7 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
     u = String(u);
     if (u.includes('finance.yahoo.com')) return new Response(JSON.stringify(yahoo(u)), { status: 200 });
     if (u.includes('api.resend.com')) return new Response('{"id":"1"}', { status: 200 });
+    if (/nseindia|sebi\.gov/.test(u)) return new Response('', { status: 404 });
     claudeCalls++;
     if (mode === 'billing') return new Response(JSON.stringify({ error: { type: 'billing_error', message: 'Your credit balance is too low to access the Anthropic API.' } }), { status: 400 });
     if (mode === 'pause') return new Response(JSON.stringify({ content: [{ type: 'text', text: '' }], stop_reason: 'pause_turn' }), { status: 200 });

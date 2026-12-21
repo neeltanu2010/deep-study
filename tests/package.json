@@ -3,7 +3,7 @@
   "private": true,
   "description": "Headless end-to-end tests for the Deep Study app, using a fake database and a fake Claude.",
   "scripts": {
-    "test": "node test.js && node backtest.test.js && node worker.test.js && node engine.test.js && node store.test.js && node accuracy.test.js && node auto.test.js && node runner.test.js && node fixes.test.js"
+    "test": "node test.js && node backtest.test.js && node worker.test.js && node engine.test.js && node store.test.js && node accuracy.test.js && node auto.test.js && node runner.test.js && node fixes.test.js && node lab.test.js"
   },
   "devDependencies": {
     "jsdom": "^24.1.0"

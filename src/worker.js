@@ -9,7 +9,7 @@ import { runApp } from './headless.js';
 const MODELS = ['claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-opus-5-5']; // first one that the API accepts
 const MAX_BODY = 400000;      // characters of prompt we accept
 const MAX_TOKENS = 6000;
-const AI_FETCH_LIMIT = 32;    // a run starts no new AI call after this many requests to Claude (Cloudflare free plan: 50 outside requests per run)
+const AI_FETCH_LIMIT = 36;    // a run starts no new AI call after this many requests to Claude (Cloudflare free plan: 50 outside requests per run)
 const bytes = t => new TextEncoder().encode(t).length; // D1 limits rows in bytes, not characters
 
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
@@ -53,7 +53,7 @@ async function callClaude(env, messages, web, ctr) {
   if (!MODEL_OK && env.DB) { try { MODEL_OK = await cfg(env, 'model'); } catch (e) {} }
   const tryModel = async (model, tool) => {
     const body = { model, max_tokens: MAX_TOKENS, messages };
-    if (web) body.tools = [{ type: tool, name: 'web_search', max_uses: 6 }];
+    if (web) body.tools = [{ type: tool, name: 'web_search', max_uses: 6, ...(web.domains ? { allowed_domains: web.domains } : {}) }];
     let r;
     try {
       r = await timedFetch('https://api.anthropic.com/v1/messages', {
@@ -91,6 +91,7 @@ async function askClaude(env, messages, wantWeb, ctr) {
   const usage = { input: 0, output: 0, searches: 0 };
   for (let turn = 0; turn < 4; turn++) {
     let { r, data } = await callClaude(env, msgs, web, ctr);
+    if (!r.ok && web && web.domains && r.status === 400 && !isBilling(data)) { web = true; ({ r, data } = await callClaude(env, msgs, true, ctr)); } // official-sites-only search refused: normal search
     if (!r.ok && web && r.status === 400 && !isBilling(data)) { web = false; ({ r, data } = await callClaude(env, msgs, false, ctr)); }
     if (!r.ok) {
       const msg = (data && data.error && data.error.message) || ('Claude API error ' + r.status);
@@ -102,7 +103,7 @@ async function askClaude(env, messages, wantWeb, ctr) {
     if (data.stop_reason !== 'pause_turn') break;
     msgs = msgs.concat([{ role: 'assistant', content: data.content }]);
   }
-  return Object.assign(pack({ content: blocks }, web), { usage });
+  return Object.assign(pack({ content: blocks }, !!web), { usage });
 }
 
 function pack(data, web) {
@@ -135,6 +136,8 @@ function setup(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS snaps (day TEXT NOT NULL, part INTEGER NOT NULL, parts INTEGER NOT NULL, size INTEGER NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (day, part))'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT NOT NULL)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS history (path TEXT NOT NULL, day TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, PRIMARY KEY (path, day))'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS chain (sym TEXT NOT NULL, day TEXT NOT NULL, spot REAL, lot INTEGER, iv REAL, pcr REAL, data TEXT NOT NULL, PRIMARY KEY (sym, day))'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS filings (id TEXT PRIMARY KEY, sym TEXT NOT NULL, at TEXT NOT NULL, title TEXT NOT NULL, link TEXT NOT NULL)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, mode TEXT NOT NULL, ok INTEGER NOT NULL, email TEXT, report TEXT)'),
   ]).catch(e => { READY.delete(env.DB); throw e; }); READY.set(env.DB, ready); }
   return ready;
@@ -361,7 +364,7 @@ async function yahooRows(sym, ctr) {
   return null;
 }
 async function importPrices(db, ctr) {
-  const out = [];
+  const out = [], got = new Map(); // the index is the same for every stock: fetch it once
   const stocks = (await db.collection('stocks').get()).docs;
   for (const st of stocks) {
     const m = st.data() || {}, id = st.id;
@@ -370,7 +373,8 @@ async function importPrices(db, ctr) {
     const jobs = [['stock', String(m.symbol || m.ticker || '').toUpperCase() + '.NS'], ['index', INDEX_SYM[String(m.index || 'Nifty 50').toLowerCase()] || '^NSEI']];
     for (const [k, sym] of jobs) {
       if (fresh(k) || sym === '.NS') continue;
-      const rows = await yahooRows(sym, ctr);
+      if (!got.has(sym)) got.set(sym, await yahooRows(sym, ctr));
+      const rows = got.get(sym);
       if (!rows) { out.push(`price history for ${sym} not available today`); continue; }
       // 'closed' = fetched after today's close, so a missing row for today means the market was shut (holiday)
       await db.doc(`stocks/${id}/series/${k}`).set({ id: k, rows, from: rows[0][0], to: rows[rows.length - 1][0], n: rows.length, at: indiaDay(), closed: afterClose(), src: 'yahoo' });
@@ -378,6 +382,107 @@ async function importPrices(db, ctr) {
     }
   }
   return out;
+}
+
+/* ---------- real option prices: NSE's own end-of-day file (free, no login) ----------
+   One row per stock and day in table chain, kept forever: [expiry, C/P, strike, open, close, settle, open interest, volume]. */
+const TRACK = { BSE: /^BSE Limited\b/i, MCX: /^Multi Commodity Exchange/i, CDSL: /^Central Depository Services/i, ANGELONE: /^Angel One\b/i };
+const NSE_UA = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36', accept: '*/*', 'accept-language': 'en-US,en;q=0.9' };
+async function unzipLines(buf, onLine) {
+  const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let e = buf.length - 22; while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('not a zip file');
+  const c = v.getUint32(e + 16, true), size = v.getUint32(c + 20, true), method = v.getUint16(c + 10, true), o = v.getUint32(c + 42, true);
+  const start = o + 30 + v.getUint16(o + 26, true) + v.getUint16(o + 28, true), body = new Blob([buf.subarray(start, start + size)]).stream();
+  const rd = (method === 8 ? body.pipeThrough(new DecompressionStream('deflate-raw')) : body).getReader(), dec = new TextDecoder(); let rest = '';
+  for (;;) { const { done, value } = await rd.read(); if (done) break; const parts = (rest + dec.decode(value, { stream: true })).split('\n'); rest = parts.pop(); for (const l of parts) onLine(l); }
+  if (rest) onLine(rest);
+}
+const cdf = x => { const t = 1 / (1 + 0.2316419 * Math.abs(x)), p = 0.3989423 * Math.exp(-x * x / 2) * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274)))); return x > 0 ? 1 - p : p; };
+const straddle = (S, K, T, v) => { const r = 0.065, q = v * Math.sqrt(T), d1 = (Math.log(S / K) + (r + v * v / 2) * T) / q, d2 = d1 - q, c = S * cdf(d1) - K * Math.exp(-r * T) * cdf(d2); return 2 * c - S + K * Math.exp(-r * T); };
+// implied volatility from the at-the-money call plus put of the expiry nearest to 30 days (at least 8 days away)
+function chainIv(rows, spot, day) {
+  const exps = [...new Set(rows.map(r => r[0]))].map(x => [x, daysBetweenISO(day, x)]).filter(x => x[1] >= 8).sort((a, b) => Math.abs(a[1] - 30) - Math.abs(b[1] - 30));
+  for (const [x, d] of exps) {
+    const ks = [...new Set(rows.filter(r => r[0] === x).map(r => r[2]))].sort((a, b) => Math.abs(a - spot) - Math.abs(b - spot)).slice(0, 2);
+    for (const k of ks) {
+      const g = t => { const r = rows.find(z => z[0] === x && z[1] === t && z[2] === k); return r && r[7] > 0 ? r[4] || r[5] : null; }, c = g('C'), p = g('P');
+      if (!c || !p) continue;
+      let lo = 0.03, hi = 3; for (let i = 0; i < 50; i++) { const m = (lo + hi) / 2; if (straddle(spot, k, d / 365, m) < c + p) lo = m; else hi = m; }
+      const iv = (lo + hi) / 2 * 100; if (iv > 5 && iv < 250) return +iv.toFixed(1);
+    }
+  }
+  return null;
+}
+async function bhavDay(env, day) {
+  const r = await timedFetch(`https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_${day.replace(/-/g, '')}_F_0000.csv.zip`, { headers: NSE_UA }, 40000);
+  if (r.status === 404) return { missing: true };
+  if (!r.ok) throw new Error('NSE answered ' + r.status);
+  const got = {}; let ix = null;
+  await unzipLines(new Uint8Array(await r.arrayBuffer()), l => {
+    if (!ix) { const h = l.trim().replace(/^\ufeff/, '').split(','); ix = Object.fromEntries(h.map((k, i) => [k.trim(), i])); if (ix.TckrSymb == null || ix.StrkPric == null) throw new Error('NSE changed the file layout'); return; }
+    const c = l.split(','), sym = c[ix.TckrSymb]; if (!TRACK[sym]) return;
+    const n = k => { const x = parseFloat(c[ix[k]]); return isFinite(x) ? x : 0; }, g = got[sym] = got[sym] || { spot: 0, lot: 0, rows: [] };
+    if (n('UndrlygPric')) g.spot = n('UndrlygPric'); if (n('NewBrdLotQty')) g.lot = n('NewBrdLotQty');
+    const t = (c[ix.OptnTp] || '').trim(); if (t !== 'CE' && t !== 'PE') return;
+    g.rows.push([c[ix.XpryDt].trim(), t[0], n('StrkPric'), n('OpnPric'), n('ClsPric'), n('SttlmPric'), n('OpnIntrst'), n('TtlTradgVol')]);
+  });
+  const st = []; let bse = 0;
+  for (const [sym, g] of Object.entries(got)) {
+    if (!g.spot || !g.rows.length) continue;
+    const ex = [...new Set(g.rows.map(x => x[0]))].filter(x => x >= day).sort().slice(0, 3);
+    const rows = g.rows.filter(x => ex.includes(x[0]) && Math.abs(x[2] / g.spot - 1) <= 0.25).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[2] - b[2]));
+    const oi = t => g.rows.filter(x => x[1] === t).reduce((p, x) => p + x[6], 0), co = oi('C');
+    if (sym === 'BSE') bse = rows.length;
+    for (const db of new Set([env.DB, archiveDb(env)])) st.push([db, db.prepare('INSERT OR REPLACE INTO chain (sym, day, spot, lot, iv, pcr, data) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(sym, day, g.spot, g.lot, chainIv(rows, g.spot, day), co ? +(oi('P') / co).toFixed(2) : null, JSON.stringify(rows))]);
+  }
+  for (const db of new Set(st.map(x => x[0]))) await db.batch(st.filter(x => x[0] === db).map(x => x[1]));
+  return { bse };
+}
+const prevDay = d => new Date(Date.parse(d + 'T12:00:00Z') - 864e5).toISOString().slice(0, 10);
+const isWeekday = d => { const w = new Date(d + 'T12:00:00Z').getUTCDay(); return w > 0 && w < 6; };
+// Every night: today's file, any of the last 7 days still missing, then a few older days until about a year is stored.
+async function optionsJob(env) {
+  await setup(env);
+  const day = indiaDay(), log = { at: new Date().toISOString(), saved: 0, missing: 0, error: null };
+  try {
+    if (env.ARCHIVE) await env.ARCHIVE.prepare('CREATE TABLE IF NOT EXISTS chain (sym TEXT NOT NULL, day TEXT NOT NULL, spot REAL, lot INTEGER, iv REAL, pcr REAL, data TEXT NOT NULL, PRIMARY KEY (sym, day))').run();
+    const have = new Set(((await env.DB.prepare("SELECT day FROM chain WHERE sym = 'BSE'").all()).results || []).map(r => r.day));
+    const want = []; let d = day; for (let i = 0; i < 8; i++) { if (isWeekday(d) && !have.has(d)) want.push(d); d = prevDay(d); }
+    let back = (await cfg(env, 'opt_back')) || prevDay(d); const recent = want.length;
+    if (have.size < 250) while (want.length < 16 && daysBetweenISO(back, day) < 400) { if (isWeekday(back) && !have.has(back)) want.push(back); back = prevDay(back); }
+    for (let i = 0; i < want.length; i++) {
+      const r = await bhavDay(env, want[i]);
+      if (r.missing) log.missing++; else log.saved++;
+      if (i >= recent) await setCfg(env, 'opt_back', prevDay(want[i]));
+    }
+  } catch (e) { log.error = String((e && e.message) || e).slice(0, 200); }
+  const c = await env.DB.prepare("SELECT COUNT(*) AS n, MAX(day) AS last FROM chain WHERE sym = 'BSE'").first();
+  Object.assign(log, { days: c.n, last: c.last }); await setCfg(env, 'opt_feed', JSON.stringify(log));
+  return log;
+}
+/* ---------- official filings: NSE's announcement feed and SEBI's feed ---------- */
+const SEBI_RE = /derivativ|futures|options|expiry|stock exchange|clearing corp|stock broker|algo|margin|depositor|investor protection|trading member|\bBSE\b|\bNSE\b/i;
+const unx = t => String(t || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'").replace(/&amp;/g, '&').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+function rssItems(xml) { return [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)].map(m => { const g = t => { const x = m[1].match(new RegExp('<' + t + '\\b[^>]*>([\\s\\S]*?)</' + t + '>', 'i')); return x ? unx(x[1]) : ''; }; return { title: g('title'), link: g('link'), desc: g('description'), date: g('pubDate') }; }); }
+const MNUM = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+function feedTime(t) { const m = String(t).match(/(\d{1,2})[- ]([A-Za-z]{3})[a-z]*[-, ]+(\d{4})(?:\s+(\d{2}:\d{2}))?/); return m && MNUM[m[2].toLowerCase()] ? `${m[3]}-${String(MNUM[m[2].toLowerCase()]).padStart(2, '0')}-${m[1].padStart(2, '0')} ${m[4] || ''}`.trim() : ''; }
+async function feedsJob(env, ctr) {
+  await setup(env); const log = { at: new Date().toISOString(), nse: null, sebi: null, added: 0 }, st = [];
+  const add = (sym, x) => { const at = feedTime(x.date); if (!at) return; const title = (sym === 'SEBI' ? x.title : (x.desc || x.title)).slice(0, 400); st.push(env.DB.prepare('INSERT OR IGNORE INTO filings (id, sym, at, title, link) VALUES (?, ?, ?, ?, ?)').bind((sym + '|' + at.slice(0, 10) + '|' + (x.link || title)).slice(0, 400), sym, at, title, /^https?:/.test(x.link) ? x.link.slice(0, 400) : '')); };
+  const read = async (k, url, each) => { try { const r = await timedFetch(url, { headers: NSE_UA }, 30000, ctr); if (!r.ok) throw new Error('answered ' + r.status); const it = rssItems(await r.text()); it.forEach(each); log[k] = it.length; } catch (e) { log[k] = 'error: ' + String((e && e.message) || e).slice(0, 120); } };
+  await read('nse', 'https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml', x => { const sym = Object.keys(TRACK).find(k => TRACK[k].test(x.title)); if (sym) add(sym, x); });
+  await read('sebi', 'https://www.sebi.gov.in/sebirss.xml', x => { if (SEBI_RE.test(x.title)) add('SEBI', x); });
+  const before = (await env.DB.prepare('SELECT COUNT(*) AS n FROM filings').first()).n; if (st.length) await env.DB.batch(st);
+  log.added = (await env.DB.prepare('SELECT COUNT(*) AS n FROM filings').first()).n - before; await setCfg(env, 'feed_log', JSON.stringify(log));
+  return log;
+}
+// what the app gets at the start of a run: recent filings, the last weeks of real option prices, and a year of implied volatility
+async function officialData(env, ctr) {
+  await feedsJob(env, ctr);
+  const from = new Date(Date.now() + 5.5 * 3600e3 - 5 * 864e5).toISOString().slice(0, 10), q = async (sql, ...a) => (await env.DB.prepare(sql).bind(...a).all()).results || [];
+  const chains = (await q("SELECT day, spot, lot, iv, pcr, data FROM chain WHERE sym = 'BSE' ORDER BY day DESC LIMIT 45")).map(r => ({ day: r.day, spot: r.spot, lot: r.lot, iv: r.iv, pcr: r.pcr, rows: JSON.parse(r.data) })).reverse();
+  return { filings: await q('SELECT sym, at, title, link FROM filings WHERE at >= ? ORDER BY at DESC LIMIT 40', from), chains, ivHist: (await q("SELECT day, iv FROM chain WHERE sym = 'BSE' AND iv IS NOT NULL ORDER BY day DESC LIMIT 260")).map(r => [r.day, r.iv]).reverse(), feed: JSON.parse((await cfg(env, 'opt_feed')) || 'null') };
 }
 
 const sgn = v => (v == null || !isFinite(v) ? '?' : (v > 0 ? '+' : '') + (+v).toFixed(2) + '%');
@@ -454,6 +559,22 @@ function buildMaster(rep, ctx) {
       f.tests.forEach(([t, yes, d]) => L.push(`- ${yes ? 'PASS' : 'not yet'}: ${t} (${d})`));
       if (f.opt) L.push(`- Option prices: implied volatility ${f.opt.iv.toFixed(0)}%, recent real moves ${f.opt.rv.toFixed(0)}%. ${f.opt.text}`);
       f.open.forEach(t => L.push(`- Open bet: ${t.sit === 'up' ? 'long' : 'short'} ${t.size}% of the book, ${t.risk}% at risk, ${Math.round(t.p * 100)}% sure: ${t.headline}${t.red ? `\n  Red team (${Math.round(t.red.p * 100)}% sure): ${t.red.why}` : ''}`));
+      L.push('');
+    }
+    // 5c. real options, filings, playbook, exits, mood, practice, rehearsals
+    if (s.lab) {
+      const b = s.lab, o = b.opt, rs = n => (n < 0 ? '-' : '') + 'Rs ' + Math.abs(Math.round(n)).toLocaleString('en-IN');
+      if (o) { const e = o.ex[0]; L.push('REAL OPTION PRICES (NSE, ' + fmtDay(o.day) + ')'); L.push(`- Implied volatility ${o.iv == null ? '?' : o.iv + '%'}${o.rank != null ? `, higher than on ${o.rank}% of past days` : ''}. Put/call open interest ${o.pcr ?? '?'}.${e && e.move ? ` Expiry ${fmtDay(e.exp)} prices in a move of about ${e.move}%.` : ''}`); L.push(b.real.n ? `- Paper trades at real prices: ${b.real.n} finished, ${b.real.win}% won, average ${sgn(b.real.avg)} on the premium.` : '- No paper trade has finished at real option prices yet.'); }
+      else L.push('REAL OPTION PRICES', '- Not received yet from NSE.' + (ctx.optErr ? ' Problem: ' + ctx.optErr : ''));
+      if (b.reh.n || b.reh.open) L.push(`- Big trade rehearsals: ${b.reh.n} finished, ${b.reh.wins} won, total ${rs(b.reh.sum)}; ${b.reh.open} open.`);
+      L.push('');
+      if (b.filings.length) { L.push('OFFICIAL FILINGS (NSE and SEBI)'); b.filings.forEach(f => L.push(`- ${f.at} ${f.sym}: ${f.title.slice(0, 180)}`)); L.push(''); }
+      if (b.play) { L.push('RESULTS-DAY PLAYBOOK'); L.push(`- ${b.play.name}, ${fmtDay(b.play.date)}. ${b.play.expected}`); if (b.play.result) L.push(`- What happened: next day ${sgn(b.play.result.m1)}${b.play.result.k ? ', the ' + b.play.result.k + ' case' : ', outside all three cases'}.`); else b.play.cases.forEach(c => L.push(`- ${c.k} (${sgn(c.low)} to ${sgn(c.high)}): ${c.plan}`)); L.push(''); }
+      const q = b.practice; L.push('PRACTICE STOCKS, EXITS AND MARKET MOOD');
+      L.push(`- Practice (${q.list.map(x => x.name).join(', ') || 'added at the next run'}): ${q.n} trades scored${q.n ? `, ${q.win}% won, average ${sgn(q.avg)}` : ''}; ${q.list.reduce((a, x) => a + x.open, 0)} open.`);
+      (rep.peersOpened || []).forEach(t => L.push(`- New practice trade ${t.sym}: ${t.sit === 'up' ? 'long' : 'short'}, expected ${sgn(t.v)}: ${t.headline}`));
+      L.push(b.exits && b.exits.n ? `- Exit rules tested on ${b.exits.n} past trades: ${b.exits.best ? `best is hold ${b.exits.best.d} days${b.exits.best.s ? `, stop at -${b.exits.best.s}%` : ''}${b.exits.best.g ? `, take profit at +${b.exits.best.g}%` : ''}` : 'no rule is clearly better yet'}.` : '- Exit rules: not enough past trades to test yet.');
+      if (b.mood) L.push(`- Market now: ${b.mood.trend} and ${b.mood.vol}.`);
       L.push('');
     }
     // 6. learning
@@ -547,7 +668,7 @@ async function totals(env) {
 async function storageMB(env) { const mb = b => (b == null ? '?' : (b / 1048576).toFixed(1)); return { live: mb(await dbSize(env.DB)), archive: env.ARCHIVE ? mb(await dbSize(env.ARCHIVE)) : '-' }; }
 async function sendMaster(env, rep, origin) {
   const day = indiaDay(), wd = new Date(day + 'T12:00:00Z').getUTCDay();
-  const ctx = { days: (await backupDays(env)).length, appUrl: (await cfg(env, 'app_url')) || origin || '', digest: await dayDigest(env, rep.at), totals: await totals(env), storage: await storageMB(env) };
+  const ctx = { days: (await backupDays(env)).length, appUrl: (await cfg(env, 'app_url')) || origin || '', digest: await dayDigest(env, rep.at), totals: await totals(env), storage: await storageMB(env), optErr: (JSON.parse((await cfg(env, 'opt_feed')) || '{}') || {}).error || null };
   let att = null;
   if (wd === 5 || daysBetweenISO((await cfg(env, 'attach_day')) || '2000-01-01', day) >= 7) {
     try { const f = await fullBackup(env); if (f.gz && f.gz.length < 9e6) { att = [{ filename: `deep-study-backup-${day}.json.gz`, content: f.gz }]; ctx.attached = true; } } catch (e) {}
@@ -592,17 +713,19 @@ async function autoRun(env, mode, origin, job = {}) {
       if (ctr.n >= AI_FETCH_LIMIT) throw stop(`This run reached its limit of ${AI_FETCH_LIMIT} requests to Claude; the rest waits for the next run.`, 'budget');
       calls++;
       const messages = toMessages(prompt);
-      let out = await askClaude(env, messages, !!opts.webSearch, ctr);
+      const web = opts.webSearch ? (Array.isArray(opts.domains) && opts.domains.length ? { domains: opts.domains } : true) : false;
+      let out = await askClaude(env, messages, web, ctr);
       // Claude busy for a moment: wait and ask once more
-      if (out.error && [429, 500, 502, 503, 529].includes(out.status) && ctr.n < AI_FETCH_LIMIT) { await new Promise(z => setTimeout(z, env.RETRY_MS ?? 20000)); out = await askClaude(env, messages, !!opts.webSearch, ctr); }
+      if (out.error && [429, 500, 502, 503, 529].includes(out.status) && ctr.n < AI_FETCH_LIMIT) { await new Promise(z => setTimeout(z, env.RETRY_MS ?? 20000)); out = await askClaude(env, messages, web, ctr); }
       if (out.error) { if (out.code === 'billing') billing = out.error; throw stop(out.error, out.code); }
       okCalls++; if (out.usage) { tok.input += out.usage.input; tok.output += out.usage.output; tok.searches += out.usage.searches; }
       return out;
     };
     let prices = [];
     if (mode === 'close') { try { prices = await importPrices(db, ctr); } catch (e) { prices = ['price history import failed']; } }
+    let official = null; try { official = await officialData(env, ctr); } catch (e) {}
     const callsLeft = () => (billing ? 0 : Math.max(0, AI_FETCH_LIMIT - ctr.n));
-    try { rep = await runApp({ db, sample, mode, flags: { lowBudget: used >= cap, callsLeft, minutes: job.minutes || 0 } }); }
+    try { rep = await runApp({ db, sample, mode, flags: { lowBudget: used >= cap, callsLeft, official, minutes: job.minutes || 0 } }); }
     finally { try { await setCfg(env, 'calls:' + month, used + calls); } catch (e) {} }
     rep.prices = prices; rep.calls = { run: calls, ok: okCalls, month: used + calls, cap, requests: ctr.n, ...tok }; rep.minutes = +((Date.now() - Date.parse(at)) / 60000).toFixed(1);
     if (job.catchup) rep.catchup = true;
@@ -681,8 +804,8 @@ async function catchupRun(env, origin, job = {}) {
 
 // The automatic runs happen inside a Durable Object, which gets 30 seconds of computing per run even on the free plan
 // (a plain scheduled Worker gets only 10 ms there). Each run is started with an alarm, so Cloudflare retries it if it crashes.
-async function jobFor(env, mode, origin, job) { return mode === 'nightly' ? nightly(env) : mode === 'catchup' ? catchupRun(env, origin, job) : autoRun(env, mode, origin, job); }
-const MODES = ['pre', 'close', 'nightly', 'catchup'];
+async function jobFor(env, mode, origin, job) { return mode === 'nightly' ? nightly(env) : mode === 'options' ? optionsJob(env) : mode === 'feeds' ? feedsJob(env) : mode === 'catchup' ? catchupRun(env, origin, job) : autoRun(env, mode, origin, job); }
+const MODES = ['pre', 'close', 'nightly', 'catchup', 'options', 'feeds'];
 export class Runner {
   constructor(ctx, env) { this.ctx = ctx; this.env = env; }
   async fetch(request) {
@@ -705,7 +828,11 @@ export class Runner {
     job.tries = (job.tries || 0) + 1;
     await this.ctx.storage.put('job', job);
     try { await jobFor(this.env, job.mode, job.origin, job); }
-    finally { await this.ctx.storage.delete('job'); }
+    finally {
+      await this.ctx.storage.delete('job');
+      // the filings feed only holds the last few hours, so this job sets its own alarm again every 2 hours
+      if (job.mode === 'feeds') { await this.ctx.storage.put('job', { ...job, at: Date.now() + 2 * 3600e3, tries: 0 }); await this.ctx.storage.setAlarm(Date.now() + 2 * 3600e3); }
+    }
   }
 }
 function runner(env, name) { return env.RUNNER ? env.RUNNER.get(env.RUNNER.idFromName(name)) : null; }
@@ -747,7 +874,12 @@ async function handleAi(request, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/api/status') { const v = env.CF_VERSION_METADATA; return json({ ok: true, ai: !!env.ANTHROPIC_API_KEY && !!env.APP_PASSWORD, web: true, key: !!env.ANTHROPIC_API_KEY, password: !!env.APP_PASSWORD, store: !!env.DB, auto: !!env.ANTHROPIC_API_KEY && !!env.DB, runner: !!env.RUNNER, archive: !!env.ARCHIVE, version: v ? { id: String(v.id || '').slice(0, 8), at: v.timestamp || '' } : null }); }
+    if (url.pathname === '/api/status') { const v = env.CF_VERSION_METADATA; let feeds = null;
+      if (env.DB) { try { await setup(env); const g = async k => { const x = JSON.parse((await cfg(env, k)) || 'null'); return x; };
+        // a data job (never a trading run) can be requested by writing config 'job_request' in the database, which only the owner can do
+        const jr = await cfg(env, 'job_request'); if (['options', 'feeds'].includes(jr)) { await env.DB.prepare("DELETE FROM config WHERE k = 'job_request'").run(); await startJob(env, jr); }
+        feeds = { options: await g('opt_feed'), filings: await g('feed_log') }; } catch (e) {} }
+      return json({ feeds, ok: true, ai: !!env.ANTHROPIC_API_KEY && !!env.APP_PASSWORD, web: true, key: !!env.ANTHROPIC_API_KEY, password: !!env.APP_PASSWORD, store: !!env.DB, auto: !!env.ANTHROPIC_API_KEY && !!env.DB, runner: !!env.RUNNER, archive: !!env.ARCHIVE, version: v ? { id: String(v.id || '').slice(0, 8), at: v.timestamp || '' } : null }); }
     if (url.pathname === '/api/ai' && request.method === 'POST') return handleAi(request, env);
     if (url.pathname === '/api/db' || url.pathname.startsWith('/api/backups')) {
       if (!env.DB) return json({ error: 'Cloud storage (D1 binding DB) is not set up.', code: 'no_store' }, 503);
@@ -792,6 +924,9 @@ export default {
     // which job: by the cron line itself (a late start could fall in the next hour); the hour is only the fallback
     const c = String(event.cron || ''), h = new Date(event.scheduledTime || Date.now()).getUTCHours();
     const mode = c.startsWith('11 3 ') ? 'pre' : c.startsWith('34 10 ') ? 'close' : c.startsWith('17 18 ') ? 'nightly' : h === 3 ? 'pre' : h === 10 ? 'close' : 'nightly';
-    ctx.waitUntil(startJob(env, mode));
+    ctx.waitUntil((async () => {
+      await startJob(env, mode);
+      if (env.RUNNER) { await startJob(env, 'feeds'); if (mode === 'nightly') await startJob(env, 'options'); }
+    })());
   },
 };

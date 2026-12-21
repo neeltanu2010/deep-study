@@ -168,3 +168,13 @@ Added on top of the paper trades; it never changes a trade's direction, its scor
 - **Option prices**: implied volatility against recent real volatility.
 - **Red team**: a second AI opinion argues against each new fair trade; recorded and scored, not obeyed.
 - **Six fund tests** must all pass, besides a readiness score of 90+ for 10 weekdays, before the app calls itself ready.
+
+## Seven additions (22 Dec 2026)
+1. **Real option prices**: every night the Worker reads NSE's end-of-day F&O file (free, no login), keeps BSE, MCX, CDSL and ANGELONE in table `chain` (copy in the archive), and fills in about a year of past days a few at a time. Fair paper trades buy their strategy at the real opening prices of the reaction day (2% slippage) and are valued at real closes; the strategy ranking learns from that.
+2. **Practice stocks** (MCX, CDSL, Angel One): same method and rules; count half toward the 50-trade fund test, with at least 25 on BSE.
+3. **Official filings**: NSE announcements and SEBI feed read every 2 hours (table `filings`) and given to the news step as facts; monthly volumes searched on official sites only.
+4. **Results-day playbook**: written up to 10 days before a result, never changed after it, checked against what happened.
+5. **Exit rules**: 12 rules replayed on daily closes; adopted (for rehearsals only) with 30+ cases, +0.3% per trade and a gain in both halves of the data.
+6. **Market mood**: rising/flat/falling and calm/wild noted on each trade; sizes halved where 15+ live trades lost money.
+7. **Big trade rehearsals**: strong calls played as whole-lot spreads at real prices with a fixed maximum loss (Trade plan, default Rs 25,000).
+Data jobs can be started by the owner by writing `options` or `feeds` to config `job_request`; the next /api/status call starts it (never a trading run).
