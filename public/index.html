@@ -10,6 +10,7 @@
 :root{color-scheme:light dark;--bg:light-dark(#fff,#0f1217);--ink:light-dark(#10131a,#e8ebf1);--mute:light-dark(#5b6271,#9aa3b3);--line:light-dark(#e2e5eb,#262c37);--soft:light-dark(#f4f6f9,#161b23);--blue:light-dark(#0b4f8a,#70b4ff);--red:light-dark(#c1121f,#ff7070);--bsoft:light-dark(#e8f0f8,#12233a);--rsoft:light-dark(#fbeaeb,#2d1719);--onb:light-dark(#fff,#0f1217);--f:'Literata',Georgia,'Times New Roman',serif}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
+.tw{overflow-x:auto;margin:8px 0}.tw table{border-collapse:collapse;width:100%;font-size:14px}.tw th,.tw td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}.tw th{color:var(--mute);font-weight:600}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 var(--f);overflow-x:clip;font-variant-numeric:tabular-nums}
 h1,h2,h3{line-height:1.08;margin:0;font-weight:600}h1{font-size:clamp(32px,6vw,50px);font-weight:700}h2{font-size:clamp(24px,4vw,32px);margin:44px 0 10px}h3{font-size:19px;line-height:1.25}
 p{margin:6px 0}a{color:var(--blue)}.wrap{max-width:1240px;margin:0 auto;padding:0 16px}.mute{color:var(--mute)}.sm{font-size:14px}.up{color:var(--blue)}.dn{color:var(--red)}
@@ -106,7 +107,7 @@ footer{border-top:1px solid var(--line);padding:18px 0 60px;color:var(--mute);fo
 /* Standalone mode (Cloudflare): when not inside a Claude artifact, give the app a small
    claude.use('sample') that talks to this site's /api/ai Worker. Storage stays on this device. */
 (function(){
-  if(self.claude||typeof fetch!=='function')return;
+  if(self.claude||typeof fetch!=='function')return;try{if(self!==self.top)return}catch(e){return}
   const K='deepstudy:pw',C='deepstudy:calls';
   const bump=()=>{try{localStorage.setItem(C,String((+localStorage.getItem(C)||0)+1))}catch(e){}};
   self.deepstudyCalls=()=>{try{return +localStorage.getItem(C)||0}catch(e){return 0}};
@@ -243,6 +244,15 @@ async function loadCloud(){const db=P.db;const snap=await db.collection('stocks'
   return{out,cache:!!snap.metadata?.fromCache}}
 const withTimeout=(p,ms)=>Promise.race([p,new Promise((_,r)=>setTimeout(()=>r(new Error('timeout')),ms))]);
 function delItem(s,c,id){const i=s[c].findIndex(x=>x.id===id);if(i>=0){s[c].splice(i,1);mark(pathItem(s.main.id,c,id))}}
+const BK='deepstudy:backups';
+function devBackups(){try{const a=JSON.parse(localStorage.getItem(BK)||'[]');return Array.isArray(a)?a:[]}catch(e){return[]}}
+function backupObj(){return{app:'deep-study',v:1,at:new Date().toISOString(),stocks:ST.stocks}}
+function autoBackup(){try{if(!Object.keys(ST.stocks).length)return;const a=devBackups(),d=today();if(a.length&&String(a[0].at).slice(0,10)===d)return;const o=backupObj();let txt=JSON.stringify(o);
+    if(txt.length>1.5e6){const lite=JSON.parse(txt);Object.values(lite.stocks).forEach(x=>{x.series={}});txt=JSON.stringify(lite)}
+    a.unshift({at:o.at,size:txt.length,data:txt});while(a.length>3)a.pop();
+    for(let i=a.length;i>0;i--){try{localStorage.setItem(BK,JSON.stringify(a.slice(0,i)));return}catch(e){}}}catch(e){}}
+function restoreBackup(o){const list=o&&o.stocks&&typeof o.stocks==='object'?Object.values(o.stocks):o&&o.main?[o]:[];let k=0;
+  list.forEach(x=>{if(!x||!x.main||!x.main.name)return;const id=sid(x.main.id||x.main.ticker||x.main.name);x.main.id=id;const st=normStock(x);ST.stocks[id]=st;ST.cur=id;markAll(st);k++});if(k){EVV++;renderAll()}return k}
 function markAll(s){mark(pathMain(s.main.id));COLLS.forEach(c=>s[c].forEach(x=>mark(pathItem(s.main.id,c,x.id))));Object.keys(s.series).forEach(k=>mark(pathItem(s.main.id,'series',k)))}
 function setPath(o,path,v){const ks=path.split('.');let x=o;for(let i=0;i<ks.length-1;i++){const k=ks[i];if(x[k]==null||typeof x[k]!=='object')x[k]=/^\d+$/.test(ks[i+1])?[]:{};x=x[k]}x[ks[ks.length-1]]=v}
 function getPath(o,path){return path.split('.').reduce((x,k)=>x==null?undefined:x[k],o)}
@@ -440,6 +450,33 @@ function backtest(s){const m=s.main,thr=num(m.auto.thr)??1.5,h=HZ[m.auto.hz||'1w
   const traded=rows.filter(r=>r.sit!=='skip');return{at:today(),n:ev.length,rows:rows.slice(-200),traded:traded.length,wins:traded.filter(r=>r.win).length,pnl:traded.reduce((t,r)=>t+r.pnl,0),cf:{up:cfs.up.slice(-120),down:cfs.down.slice(-120)},thr,hz:m.auto.hz}}
 function liveStats(s){const c=s.trades.filter(t=>t.auto&&t.status==='closed'&&t.sit!=='skip'&&!t.late);const w=c.filter(t=>t.win).length;return{closed:c.length,wins:w,rate:c.length?Math.round(w/c.length*100):null,pnl:c.reduce((a,t)=>a+(t.pnl||0),0),open:s.trades.filter(t=>t.auto&&t.status==='open').length}}
 
+/* ---------- fair comparison with simple rules ---------- */
+function baselines(s){
+  const all=s.trades.filter(t=>t.auto&&t.status==='closed'&&!t.late&&num(t.move)!=null).sort((a,c)=>String(a.date||'').localeCompare(String(c.date||'')));
+  const tr=all.filter(t=>t.sit!=='skip');
+  const st=(arr,f)=>{if(!arr.length)return{n:0,rate:null,avg:null,sum:0};const p=arr.map(f);const w=p.filter(x=>x>0).length;const sum=p.reduce((a,b)=>a+b,0);return{n:arr.length,rate:Math.round(w/arr.length*100),avg:sum/arr.length,sum}};
+  const app=st(tr,t=>num(t.pnl)||0),longSame=st(tr,t=>num(t.move)),long=st(all,t=>num(t.move)),short=st(all,t=>-num(t.move));
+  const coin={n:all.length,rate:all.length?50:null,avg:all.length?0:null,sum:0};
+  const sk=all.filter(t=>t.sit==='skip'),skw=sk.filter(t=>t.win).length;
+  let bh=null;const rs=rowsFor(s,'stock');if(all.length&&rs.length){const d0=all[0].date;let a=null;for(const r of rs){if(r[0]<=d0)a=r;else break}if(!a)a=rs[0];const z=rs[rs.length-1];if(a&&z&&a[1]>0&&z[0]>a[0])bh={from:a[0],to:z[0],pct:(z[1]/a[1]-1)*100}}
+  const h=Math.floor(tr.length/2),r1=h?st(tr.slice(0,h),t=>num(t.pnl)||0):null,r2=h?st(tr.slice(h),t=>num(t.pnl)||0):null,last10=st(tr.slice(-10),t=>num(t.pnl)||0);
+  const NEED=20;let verdict;
+  if(app.n<NEED)verdict={code:'early',text:`Only ${app.n} scored trade${app.n===1?'':'s'} so far. It needs at least ${NEED} before anyone can say if it beats simple rules.`};
+  else{const bestAvg=Math.max(long.avg??0,short.avg??0,0),bestRate=Math.max(long.rate??0,short.rate??0,50);
+    verdict=app.avg>bestAvg&&app.rate>bestRate?{code:'beating',text:`Beating simple rules: ${app.rate}% wins and ${pct(app.avg)} per trade, against the best simple rule at ${bestRate}% and ${pct(bestAvg)}.`}:{code:'behind',text:`Not beating simple rules yet: ${app.rate}% wins and ${pct(app.avg)} per trade, against the best simple rule at ${bestRate}% and ${pct(bestAvg)}.`}}
+  const trend=r1&&r2&&h>=5?(r2.rate>r1.rate?'improving':r2.rate<r1.rate?'getting worse':'flat'):null;
+  return{app,longSame,long,short,coin,skip:{n:sk.length,right:skw,rate:sk.length?Math.round(skw/sk.length*100):null},bh,first:r1,second:r2,last10,trend,verdict,need:NEED}}
+function baselineHTML(s){const b=baselines(s);const f=x=>x.n?`<td>${x.n}</td><td>${x.rate}%</td><td class="${cls(x.avg)}">${pct(x.avg)}</td><td class="${cls(x.sum)}">${pct(x.sum)}</td>`:'<td>0</td><td>—</td><td>—</td><td>—</td>';
+  return `<h2>Is it better than simple rules?</h2><p class="mute sm">A fair test. Every scored decision (late news left out) is also played by simple rules on the same days. The app only counts as smart if it beats all of them over at least ${b.need} trades.</p>
+  <div class="tw"><table><thead><tr><th>Rule</th><th>Trades</th><th>Win rate</th><th>Avg move per trade</th><th>Total</th></tr></thead><tbody>
+  <tr><td><b>The app (its own trades)</b></td>${f(b.app)}</tr>
+  <tr><td>Always buy, on the app's trade days</td>${f(b.longSame)}</tr>
+  <tr><td>Always buy, after every news item</td>${f(b.long)}</tr>
+  <tr><td>Always sell, after every news item</td>${f(b.short)}</tr>
+  <tr><td>Coin flip (expected)</td>${b.coin.n?`<td>${b.coin.n}</td><td>50%</td><td>0.0%</td><td>0.0%</td>`:'<td>0</td><td>—</td><td>—</td><td>—</td>'}</tr>
+  </tbody></table></div>
+  <div class="kv"><div><span>Buy and hold since first decision</span><b class="${cls(b.bh&&b.bh.pct)}">${b.bh?pct(b.bh.pct):'—'}</b></div><div><span>Stood aside correctly</span><b>${b.skip.n?b.skip.right+' of '+b.skip.n:'—'}</b></div><div><span>Win rate, first half → second half</span><b>${b.first&&b.second?b.first.rate+'% → '+b.second.rate+'%':'—'}</b></div><div><span>Last 10 trades</span><b>${b.last10.n?b.last10.rate+'% wins':'—'}</b></div></div>
+  <p class="${b.verdict.code==='beating'?'up':b.verdict.code==='behind'?'dn':'mute'}"><b>${esc(b.verdict.text)}</b>${b.trend?' Trend: '+esc(b.trend)+'.':''}</p>`}
 /* ---------- other derived metrics ---------- */
 const latestSnap=s=>[...s.snaps].sort((a,b)=>String(b.at||'').localeCompare(String(a.at||'')))[0]||null;
 const checkTotal=m=>(m.check.items||[]).reduce((t,i)=>t+(num(i.s)||0),0);
@@ -549,6 +586,7 @@ function renderBrain(){const v=$('#v-brain'),s=cur();if(!s){v.innerHTML='';retur
   v.innerHTML=`<h2>How the app learns</h2>
   <div class="steps"><div><b>1. Cues</b>Each event is broken into cues: type, surprise, crowd mood, macro regime, run-up before it, and what the AI said.</div><div><b>2. Predict</b>Three voices predict the move: the AI (calibrated), the brain (learned cue weights) and plain history. Better track record = bigger say.</div><div><b>3. Decide</b>If the blended move beats your conviction bar it takes a paper trade and picks an option strategy; if not, it stands aside.</div><div><b>4. Score</b>When the real move is known, every decision and every strategy is scored, wins and mistakes alike.</div><div><b>5. Learn</b>Prediction error updates each cue (Rescorla–Wagner rule), AI calibration and strategy win rates. Big misses ask you for a lesson.</div></div>
   <div class="kv"><div><span>Events learned from</span><b>${b.n}</b></div><div><span>Brain error (recent half)</span><b>${b.mae!=null?'±'+b.mae.toFixed(1)+'%':'—'}</b></div><div><span>Better than guessing “no move”</span><b class="${cls(beat)}">${beat!=null?beat+'%':'—'}</b></div><div><span>AI direction hit rate</span><b>${cal.rate!=null?cal.rate+'%':'—'}</b></div><div><span>AI size calibration</span><b>${cal.n>=3?'×'+cal.k.toFixed(2):'—'}</b></div><div><span>Live paper win rate</span><b>${ls.rate!=null?ls.rate+'%':'—'}</b></div><div><span>Live paper P&L (sum of % moves)</span><b class="${cls(ls.pnl)}">${ls.closed?pct(ls.pnl):'—'}</b></div></div>
+  ${baselineHTML(s)}
   <h2>Win rate over time</h2><p class="mute sm">Each point is a scored paper decision, in date order. A rising line means the app is getting better.</p>
   <div class="seg">${[['live','Live decisions'],['bt','Backtest']].map(([k,l])=>`<button data-act="decF" data-v="${k}" class="${UI.decF===k?'on':''}">${l}</button>`).join('')}</div>
   <svg class="ch" id="winCh" height="220"></svg><div class="key"><span><i></i>Cumulative win rate</span><span><i class="b"></i>Last 10 decisions</span><span><i class="r"></i>Cumulative P&L (right scale)</span></div><p class="sm mute" id="winNote"></p>
@@ -722,7 +760,7 @@ function contextText(s){const m=s.main,ls=latestSnap(s),b=brain(s),ls2=liveStats
   dossier:Object.fromEntries(Object.entries(m.dossier||{}).map(([k,v])=>[k,String(v.text||'').slice(0,1200)])),expectations:ls?{price:ls.price,pe:ls.pe,mood:ls.mood,consensus:ls.consensus,targets:ls.targets,guidance:ls.guidance,pricedIn:ls.pricedIn,keyDebates:ls.keyDebates,asOf:ls.asOf}:null,
   macro:{score:macroScore(m).score,summary:m.macro.summary,factors:m.macro.factors.filter(f=>f.reading||num(f.effect)).map(f=>`${f.name}: ${f.reading} (${f.trend}), effect ${f.effect}`)},
   patterns:allPatterns(s).slice(0,15).map(p=>`${catName(p.cat)} / ${p.surp}: n=${p.n}, avg next day ${pct(p.a1)}, 1 month ${pct(p.a20)}`),insights:insights(s).map(t=>t.replace(/<[^>]+>/g,'')),
-  brain:{events:b.n,error:b.mae,topCues:Object.entries(b.W[1]).filter(([k])=>(b.N[k]||0)>=2).sort((x,y)=>Math.abs(y[1])-Math.abs(x[1])).slice(0,8).map(([k,w])=>cueName(k)+' '+pct(w))},paperTrading:{live:ls2,backtest:m.bt?{trades:m.bt.traded,wins:m.bt.wins,pnl:m.bt.pnl}:null},
+  brain:{events:b.n,error:b.mae,topCues:Object.entries(b.W[1]).filter(([k])=>(b.N[k]||0)>=2).sort((x,y)=>Math.abs(y[1])-Math.abs(x[1])).slice(0,8).map(([k,w])=>cueName(k)+' '+pct(w))},paperTrading:{vsSimpleRules:(()=>{const z=baselines(s);return{app:z.app,alwaysBuy:z.long,alwaysSell:z.short,buyHold:z.bh,verdict:z.verdict.text,trend:z.trend}})(),live:ls2,backtest:m.bt?{trades:m.bt.traded,wins:m.bt.wins,pnl:m.bt.pnl}:null},
   recentEvents:[...s.events].sort((a,c)=>byDate(c,a)).slice(0,25).map(e=>`${e.date} ${catName(e.category)} ${e.surprise||''}: ${e.title} | 1d ${pct(mv(e,1))} 1m ${pct(mv(e,20))}${e.lesson?' | lesson: '+e.lesson:''}`),
   mistakes:s.news.filter(n=>n.mistake).slice(0,8).map(n=>`${n.date} ${n.headline}: ${n.mistakeWhy}${n.lesson?' | lesson: '+n.lesson:''}`),recentNews:s.news.filter(n=>n.status!=='dismissed').slice(0,12).map(n=>`${n.date}: ${n.headline}`),notes:s.notes.slice(0,15).map(n=>`${String(n.at).slice(0,10)} [${n.tag}] ${String(n.text).slice(0,300)}`)};
   let j=JSON.stringify(o);if(j.length>26000)j=j.slice(0,26000)+'…';return j}
@@ -736,7 +774,7 @@ function renderSetup(){const v=$('#v-setup'),s=cur();const st=Object.values(ST.s
   <div class="field"><label for="f-index">Index prices (${esc(ser('index'))})</label><input type="file" id="f-index" accept=".csv,.txt,text/csv"><textarea id="t-index" placeholder="…or paste CSV text here" style="min-height:70px;margin-top:6px"></textarea><button class="btn s" data-act="pimp" data-k="index" style="margin-top:6px">Load pasted index prices</button></div></div>`:''}
   <h2>Your stocks</h2>${st.map(x=>`<div class="rule btns" style="justify-content:space-between"><span><b>${esc(x.main.name)}</b> <span class="mute sm">${esc(x.main.ticker)} · ${x.events.length} events · ${x.news.length} news</span></span><span class="btns" style="margin:0">${x.main.id!==ST.cur?`<button class="btn s" data-act="switch" data-id="${esc(x.main.id)}">Open</button>`:'<span class="tag">Open now</span>'}<button class="btn s red" data-act="delstock" data-id="${esc(x.main.id)}">${UI.del===x.main.id?'Tap again: delete everything':'Delete'}</button></span></div>`).join('')||'<p class="mute">None yet.</p>'}
   <div class="btns"><button class="btn" data-act="newstock">Add another stock</button></div>
-  <h2>Backup</h2><p class="sm">Copy everything about this stock as text, or paste a backup to restore it.</p>${s?`<div class="btns"><button class="btn" data-act="copyjson">Copy backup</button><button class="btn ghost" data-act="prune">Remove dismissed news</button></div>`:''}<textarea id="impT" placeholder="Paste a backup here" style="min-height:70px"></textarea><div class="btns"><button class="btn" data-act="importjson">Restore from pasted backup</button></div>
+  <h2>Backup</h2><p class="sm">Your data is kept in three places: the cloud database, a daily backup file in your Google Drive (folder “Deep Study backups”, made by the after-close task), and the last 3 days on this device. To restore, paste a backup file’s text below, or use a device backup.</p>${devBackups().length?`<div class="btns">${devBackups().map((x,i)=>`<button class="btn ghost" data-act="devrestore" data-i="${i}">Restore device backup of ${esc(fmtD(String(x.at).slice(0,10)))}</button>`).join('')}</div>`:''}${s?`<div class="btns"><button class="btn" data-act="copyjson">Copy backup</button><button class="btn" data-act="dlbackup">Download backup file</button><button class="btn ghost" data-act="prune">Remove dismissed news</button></div>`:''}<textarea id="impT" placeholder="Paste a backup here" style="min-height:70px"></textarea><div class="btns"><button class="btn" data-act="importjson">Restore from pasted backup</button></div>
   <h2>Status</h2><p class="sm">Storage: <b>${P.db?'cloud (synced across your devices)':P.dbState==='wait'?'connecting…':'this device only'}</b> · AI: <b>${P.aiState==='on'?'on'+(self.deepstudyCalls?' ('+self.deepstudyCalls()+' calls on this device)':''):P.aiState==='wait'?'connecting…':'off'}</b> · Web search for AI: <b>${P.aiWeb?'on':'off'}</b></p>`}
 
 /* ---------- router ---------- */
@@ -948,7 +986,10 @@ Use null when unknown. If the stock has no listed options, set note to "no optio
  switch:(b,d)=>{ST.cur=d.id;UI.sel=null;UI.quiz=null;UI.chat=[];saveLocal();renderAll()},newstock:()=>{ST.cur=null;saveLocal();window.scrollTo(0,0);renderAll()},
  delstock:(b,d)=>{if(UI.del!==d.id){UI.del=d.id;b.textContent='Tap again: delete everything';return}UI.del=null;const s=ST.stocks[d.id];if(!s)return;const paths=[pathMain(d.id)];COLLS.forEach(c=>s[c].forEach(x=>paths.push(pathItem(d.id,c,x.id))));Object.keys(s.series).forEach(k=>paths.push(pathItem(d.id,'series',k)));delete ST.stocks[d.id];paths.forEach(p=>mark(p));if(ST.cur===d.id)ST.cur=Object.keys(ST.stocks)[0]||null;renderAll();toast('Stock deleted')},
  copyjson:async()=>{const s=cur();try{await navigator.clipboard.writeText(JSON.stringify(s));toast('Backup copied. Paste it somewhere safe.')}catch(e){const t=$('#impT');if(t){t.value=JSON.stringify(s);t.select()}toast('Copy was blocked; the backup is in the box below, select and copy it.')}},
- importjson:()=>{let o;try{o=JSON.parse($('#impT').value)}catch(e){toast('That is not a valid backup.');return}if(!o||!o.main||!o.main.name){toast('That is not a valid backup.');return}const id=sid(o.main.id||o.main.ticker||o.main.name);o.main.id=id;const s=normStock(o);ST.stocks[id]=s;ST.cur=id;markAll(s);EVV++;renderAll();toast('Backup restored')},
+ importjson:()=>{let o;try{o=JSON.parse($('#impT').value)}catch(e){toast('That is not a valid backup.');return}if(!confirm('Restore this backup? It replaces the stored data for the stocks in it.'))return;const k=restoreBackup(o);toast(k?'Backup restored':'That is not a valid backup.')},
+ dlbackup:async()=>{const fn='deep-study-backup-'+today()+'.json';let dl=null;try{dl=self.claude&&self.claude.use&&!self.claude.standalone?await self.claude.use('downloads'):null}catch(e){}if(dl){try{await dl.save({filename:fn,data:JSON.stringify(backupObj())});toast('Backup file saved.')}catch(e){toast('The download was not saved. Use Copy backup instead.')}return}
+  try{const txt=JSON.stringify(backupObj());const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([txt],{type:'application/json'}));a.download=fn;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1500);toast('Backup file saved (if your browser allows downloads here). Copy backup also works.')}catch(e){toast('Download was blocked here. Use Copy backup instead.')}},
+ devrestore:(b,d)=>{const x=devBackups()[+d.i];if(!x)return;if(!confirm('Restore the device backup from '+fmtD(String(x.at).slice(0,10))+'? It replaces the stored data, and the cloud copy is updated to match.'))return;let o;try{o=JSON.parse(x.data)}catch(e){toast('That backup is damaged.');return}const k=restoreBackup(o);toast(k?'Backup restored':'That backup is empty.')},
  prune:()=>{const s=cur();const d=s.news.filter(n=>n.status==='dismissed');d.forEach(n=>delItem(s,'news',n.id));renderSetup();toast(d.length+' dismissed item'+(d.length===1?'':'s')+' removed')},
  close:()=>closeModal()
 };
@@ -979,8 +1020,9 @@ function start(d){d=d||{};loadLocal();if(Array.isArray(d.chat))UI.chat=d.chat.sl
   const use=self.claude&&self.claude.use;if(!use){P.dbState='off';P.aiState='off';processAll();renderAll();return}
   Promise.resolve(use('db')).then(async db=>{if(!db){P.dbState='off';setSync();processAll();if(UI.tab==='setup')renderSetup();return}P.db=db;P.dbState='on';setSync('Syncing…');
     try{await flush();if(P.dirty.size){setSync('Saved on this device; cloud sync will retry');return}const {out,cache}=await withTimeout(loadCloud(),20000);
-      if(Object.keys(out).length||!cache){const keep=ST.cur;ST.stocks=out;ST.cur=out[keep]?keep:Object.keys(out)[0]||null;EVV++;saveLocal();renderAll()}processAll();setSync()}catch(e){setSync('Saved on this device; cloud sync will retry');setTimeout(()=>{flush()},15000)}}).catch(()=>{P.dbState='off';setSync()});
+      if(Object.keys(out).length||!cache){const keep=ST.cur;ST.stocks=out;ST.cur=out[keep]?keep:Object.keys(out)[0]||null;EVV++;saveLocal();renderAll()}autoBackup();processAll();setSync();P.loaded=true}catch(e){setSync('Saved on this device; cloud sync will retry');setTimeout(()=>{flush()},15000)}}).catch(()=>{P.dbState='off';setSync()});
   Promise.resolve(use('sample')).then(async sm=>{if(!sm){P.aiState='off';renderAll();return}P.ai=sm;P.aiState='on';try{const l=await sm.limits();P.aiWeb=!!(l&&l.webSearch)}catch(e){P.aiWeb=false}renderAll()}).catch(()=>{P.aiState='off';renderAll()})}
+self.__deepstudy={idle:()=>!!P.loaded&&!P.flushing&&!P.dirty.size,loaded:()=>!!P.loaded,dirty:()=>P.dirty.size,state:()=>ST,summary:()=>Object.values(ST.stocks).map(s=>({id:s.main.id,name:s.main.name,live:liveStats(s),vs:baselines(s),open:s.trades.filter(t=>t.auto&&t.status==='open').map(t=>({date:t.date,headline:t.headline,sit:t.sit,v:t.v,strat:t.strat&&t.strat.k||null})),closed:s.trades.filter(t=>t.auto&&t.status==='closed').map(t=>({date:t.date,closed:t.closed,headline:t.headline,sit:t.sit,v:t.v,move:t.move,pnl:t.pnl,win:t.win,late:!!t.late,optRet:t.optRet}))}))};
 const H=self.claude&&self.claude.hot;if(H&&H.snapshot)H.snapshot(()=>({tab:UI.tab,chat:UI.chat.slice(-20),draft:($('#askIn')&&$('#askIn').value)||''}));
 if(H&&H.ready)H.ready(d=>start(d||{}));else start((H&&H.data)||{});
 }

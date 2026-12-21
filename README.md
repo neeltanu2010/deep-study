@@ -37,6 +37,29 @@ Never put the API key in the code or in chat.
 6. **Strategy learning**: every scored decision is replayed with all 10 option strategies, so the app learns which ones work for this stock.
 7. **Backtest**: a walk-forward replay of past events to build the base of learning from past years.
 
+## Trading on its own (daily engine)
+
+`tools/engine.js` runs the app's own code headless (with jsdom) on a copy of the database, so the app opens new paper decisions and scores old ones every weekday evening, even if nobody opens it. The after-close scheduled task:
+
+1. saves the day's close and news,
+2. reads every collection to files and runs `node tools/engine.js --out <dir> stocks=<file> stocks/BSE/news=<file> ...`,
+3. writes the changed documents listed in `manifest.json` back to the database,
+4. uploads `backup-after.json` to Google Drive and emails a report.
+
+A second run on the same day changes nothing. Test: `cd tests && npm install && npm test`.
+
+## Fair test against simple rules
+
+The Brain tab plays every scored decision against simple rules on the same days: always buy, always sell, coin flip, and buy and hold since the first decision. The app only counts as "beating simple rules" after at least 20 scored trades, and only if it beats all of them on both win rate and average move per trade.
+
+## Backups
+
+- Cloud database (the main copy).
+- A daily backup file in Google Drive, folder "Deep Study backups", made by the after-close task (and a copy of the app file on Fridays).
+- The last 3 days on each device (Setup, Backup).
+- Setup has Copy backup and Download backup file. To restore, paste a backup file's text into Setup, Backup. Both one-stock backups and whole-app backup files work.
+- The app's code is in this repo and in the artifact's version history.
+
 ## Daily prices
 
 Prices come from three sources, merged into one daily series:
