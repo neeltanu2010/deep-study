@@ -11,6 +11,9 @@
   "d1_databases": [
     { "binding": "DB", "database_name": "deep-study-data", "database_id": "bbee1aca-52d5-49af-be51-d25a7ffdbd69" }
   ],
+  // The automatic runs execute inside this Durable Object (30 s of computing per run, also on the free plan).
+  "durable_objects": { "bindings": [{ "name": "RUNNER", "class_name": "Runner" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Runner"] }],
   // Automatic runs (UTC): 03:11 = 8:41 am India before the open (weekdays), 10:34 = 4:04 pm after the close (weekdays),
   // 18:17 = 11:47 pm nightly backup (every day).
   "triggers": { "crons": ["11 3 * * MON-FRI", "34 10 * * MON-FRI", "17 18 * * *"] },

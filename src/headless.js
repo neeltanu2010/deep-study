@@ -44,10 +44,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // db: an object with the page's database shape ({collection, doc}) plus commit().
 // sample: async (prompt, opts) => ({text, sources}).
-export async function runApp({ db, sample, mode }) {
+export async function runApp({ db, sample, mode, flags = {} }) {
   const limits = async () => ({ webSearch: true });
   const smp = Object.assign(async (p, o) => sample(p, o), { limits });
-  const claude = { headless: true, use: async n => (n === 'db' ? db : n === 'sample' ? smp : null) };
+  const claude = { headless: true, lowBudget: !!flags.lowBudget, use: async n => (n === 'db' ? db : n === 'sample' ? smp : null) };
   const G = makeEnv(claude);
   bootApp(G);
   const E = G.self.__deepstudy;

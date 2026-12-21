@@ -133,7 +133,7 @@ The Worker runs the app's own code by itself (`src/app.gen.js` is generated from
 - **11:47 pm India, daily** — full backup (kept forever), and an email if a run did not finish.
 - Uses the `ANTHROPIC_API_KEY` secret. Email goes through Resend: the key is the `RESEND_API_KEY` secret or the `resend_key` row of the D1 `config` table, with `mail_to` and `mail_from` rows.
 - Run history: Setup → Automatic runs (with "Run now"). A run that stops early changes nothing.
-- On the Workers free plan a run may hit the 10 ms CPU limit; the nightly check emails you if that happens. Workers Paid removes the limit.
+- Runs execute inside a Durable Object (`Runner`, started by an alarm), which gets 30 s of CPU per run even on the Workers free plan; a plain cron Worker would get only 10 ms.
 
 ## App icon
 `public/icon.svg` and PNG sizes; `manifest.webmanifest` and an Apple touch icon, so "Add to Home Screen" on iPhone shows the Deep Study icon.
@@ -142,3 +142,12 @@ The Worker runs the app's own code by itself (`src/app.gen.js` is generated from
 - Every weekday run also does 2-3 study jobs by itself (web research): the 11 dossier sections, the thesis / variant view / kill criteria / pre-mortem (never overwriting your own text), the growth view with bull, base and bear cases, KPI history, a note for every manual study task, past events for memory (walking back up to 4 years), and a weekly self-test quiz answered only from its own notes. Old notes are refreshed after 90 days.
 - On after-close runs the Worker imports about 5 years of daily prices for the stock and its index (weekly), so every event gets real 1-day, 1-week and 1-month moves.
 - **Readiness score (0-100), cumulative**: each day it moves a quarter of the way from yesterday's score toward that day's measured score (so it builds up over time and can fall); saved every day in the learning diary and drawn as a line in the Brain tab: proven trading edge 40, recent form 10, forecast skill 15, AI judgment 10, knowledge 10, memory 10, learning from mistakes 5. Most points need proven fair paper-trading results (50+ trades that clearly beat simple rules), so reading alone cannot reach 90. "Ready by its own test" = 90+ held for 10 trading days.
+
+## Built to run for years without you
+- **Self-healing:** if the 4:04 pm run did not finish, the 11:47 pm job runs it; you get an email only if something is still missing.
+- **Model retirement:** if the known Claude model names stop working, it asks the API for the newest Sonnet and saves it. Newer web-search tool versions are tried too.
+- **Time limits:** each Claude call has a 4-minute limit and each run a time budget, so one slow answer cannot block a run.
+- **Budget guard:** Claude calls are counted per month (`calls:YYYY-MM` in `config`); above `max_calls_month` (default 1200) it skips extra research but keeps trading and learning.
+- **Exact prices:** 5 years of daily prices are refreshed every weekday; the AI price search is only a backup.
+- **Self-tuning:** a weekly walk-forward backtest; at most once a month the conviction bar may change, only if past data shows a clear gain (0.3%+ per trade over 15+ trades). Every change is emailed and logged.
+- **Weekly summary** email on Saturday nights: score trend, trades, weakest part, run health, backups and API use.

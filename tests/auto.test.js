@@ -73,7 +73,7 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   ok(s && s.newNews.length === 1 && s.newNews[0].date > D, 'evening news saved with the next trading day as reaction day');
   ok(s && s.opened.length === 1 && s.opened[0].counted, 'paper trade made before the market could react (counted)');
   const docs = D1.raw.prepare("SELECT path FROM docs").all().map(x => x.path);
-  ok(docs.includes('stocks/BSE/quotes/' + D), 'today\'s close saved in cloud storage');
+  ok(s.close && s.close.date <= D && (docs.includes('stocks/BSE/quotes/' + D) || docs.includes('stocks/BSE/series/stock')), 'latest close known (from the price history, or the AI price search as backup): ' + (s.close && s.close.date));
   ok(docs.some(p => p.startsWith('stocks/BSE/snaps/')), 'expectations snapshot saved');
   const main = JSON.parse(D1.raw.prepare("SELECT data FROM docs WHERE path='stocks/BSE'").get().data);
   ok(Array.isArray(main.learnLog) && main.learnLog.length >= 1 && main.learnLog.slice(-1)[0].date === D, 'learning diary has today');

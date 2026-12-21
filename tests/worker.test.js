@@ -21,7 +21,7 @@ let errors=[];const ok=(c,m)=>{if(!c){errors.push(m);console.log('FAIL',m)}else 
   r=await W.fetch(post({prompt:[{role:'assistant',content:'a'},{role:'user',content:'b'},{role:'user',content:'c'}]},'pw'),env);await r.text();
   const ms=calls[1].b.messages;ok(ms[0].role==='user'&&ms.length===3,'chat messages are made valid');
   r=await W.fetch(post({prompt:''},'pw'),env);ok(r.status===400,'empty prompt rejected');
-  process.env.NOTOOL='1';calls=[];r=await W.fetch(post({prompt:'hi',webSearch:true},'pw'),env);d=JSON.parse(await r.text());ok(d.text&&d.web===false&&calls.length===2,'falls back without web search');
+  process.env.NOTOOL='1';calls=[];r=await W.fetch(post({prompt:'hi',webSearch:true},'pw'),env);d=JSON.parse(await r.text());ok(d.text&&d.web===false&&calls.length===3,'tries the newer web search tool, then falls back without web search');
   global.fetch=realFetch;
 
   // page shim

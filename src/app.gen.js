@@ -1022,28 +1022,40 @@ async function autoStudy(s,max,rep){const done=[];for(const j of studyQueue(s).s
    mode 'pre'  : before the market opens - news only, so decisions are made in time
    mode 'close': after the close - prices, news, outcomes, lessons from mistakes, scoring, learning diary
    Weekly on Mondays the close run also refreshes expectations (with option IV), the calendar and macro. */
+// Walk-forward check of the conviction bar, at most once a month. It changes the bar only when past data shows a clear gain
+// (0.3% or more per trade, 15+ trades), and the change is reported; live trades then test it on new data.
+function tuneBar(s){const m=s.main,bt=m.bt;if(!bt||!Array.isArray(bt.rows)||bt.rows.length<30)return null;if(m.auto.tuneChecked&&daysBetween(m.auto.tuneChecked,today())<30)return null;
+  m.auto.tuneChecked=today();mark(pathMain(m.id));const cost=num(m.auto.cost)??0.1,cur=num(m.auto.thr)??1.5;
+  const ev=thr=>{const tr=bt.rows.filter(r=>r.v!=null&&Math.abs(r.v)>=thr&&r.move!=null);if(tr.length<15)return null;const p=tr.map(r=>Math.sign(r.v)*r.move-cost);return{thr,n:tr.length,avg:p.reduce((a,b)=>a+b,0)/p.length,win:Math.round(p.filter(x=>x>0).length/p.length*100)}};
+  const c=ev(cur),res=[1,1.5,2,2.5,3].map(ev).filter(Boolean).sort((a,b)=>b.avg-a.avg);if(!c||!res.length)return null;const best=res[0];
+  if(best.thr===cur||best.avg-c.avg<0.3)return{kept:cur,why:`Checked the trade bar on ${res.length} settings; ${cur}% is still about as good as any.`};
+  m.auto.thr=String(best.thr);const t={at:today(),from:cur,to:best.thr,why:`On past events, a ${best.thr}% bar averaged ${pct(best.avg)} per trade (${best.n} trades, ${best.win}% wins) against ${pct(c.avg)} at ${cur}%.`};
+  m.auto.tuned=t;(m.auto.tuneLog=m.auto.tuneLog||[]).push(t);mark(pathMain(m.id));return t}
 async function autoRun(mode){const rep={mode,at:new Date().toISOString(),day:today(),steps:[],errors:[],notes:[],stocks:[]};
+  const until=Date.now()+(mode==='pre'?8:10)*60e3,timeLeft=()=>Date.now()<until,low=!!(self.claude&&self.claude.lowBudget);if(low)rep.notes.push('Monthly AI budget reached: skipped extra research today.');
   const step=async(name,fn)=>{try{const r=await fn();rep.steps.push([name,r==null?'ok':r]);return r}catch(e){const m=(e&&e.message)||String(e);if(/estimated|not find the price reaction/i.test(m))rep.notes.push(name+': '+m);else rep.errors.push(name+': '+m)}};
   for(const s of Object.values(ST.stocks)){ST.cur=s.main.id;const before=new Set(s.trades.map(t=>t.id)),closedBefore=new Set(s.trades.filter(t=>t.status==='closed').map(t=>t.id)),newsBefore=new Set(s.news.map(n=>n.id)),lessonsBefore=new Set(s.news.filter(n=>len(n.lesson)).map(n=>n.id));
     const lastQ=lastQuote(s);
-    if(mode==='close'){await step('prices',()=>fetchQuotes(()=>{}));}
+    const hasToday=k=>rowsFor(s,k).some(r=>r[0]===today());
+    if(mode==='close'&&!(hasToday('stock')&&hasToday('index')))await step('prices',()=>fetchQuotes(()=>{}));
     await step('news',()=>fetchNews(()=>{}));
     processPending(s);
     if(mode==='close'){
       const left=s.news.filter(n=>!n.actual&&n.status!=='dismissed'&&daysBetween(n.date||today(),today())>=4&&!seriesCovers(s,n.date)).sort(byDate).slice(0,2);
-      for(const n of left)await step('outcome',()=>aiOutcome(s,n,()=>{}));
+      for(const n of left)if(timeLeft())await step('outcome',()=>aiOutcome(s,n,()=>{}));
       const pm=s.news.filter(n=>n.mistake&&!len(n.lesson)&&n.status!=='dismissed').slice(0,2);
-      for(const n of pm)await step('lesson',()=>postMortem(s,n,()=>{}));
+      for(const n of pm)if(timeLeft())await step('lesson',()=>postMortem(s,n,()=>{}));
       const dow=new Date(Date.parse(today()+'T12:00:00Z')).getUTCDay();const old=x=>!x||daysBetween(String(x).slice(0,10),today())>=6;
-      if(dow===1||old(latestSnap(s)&&latestSnap(s).at))await step('expectations',()=>fetchSnap(()=>{}));
-      if(dow===1||old(s.main.calAt))await step('calendar',()=>fetchCal(()=>{}));
-      if(dow===1||old(s.main.macro&&s.main.macro.at))await step('macro',()=>fetchMacro(()=>{}));
-      resolveDecisions(s)}
-    const studied=await autoStudy(s,mode==='pre'?3:2,rep);
+      if(!low&&timeLeft()&&(dow===1||old(latestSnap(s)&&latestSnap(s).at)))await step('expectations',()=>fetchSnap(()=>{}));
+      if(!low&&timeLeft()&&(dow===1||old(s.main.calAt)))await step('calendar',()=>fetchCal(()=>{}));
+      if(!low&&timeLeft()&&(dow===1||old(s.main.macro&&s.main.macro.at)))await step('macro',()=>fetchMacro(()=>{}));
+      resolveDecisions(s);
+      if((dow===1||!s.main.bt||!s.main.bt.at||daysBetween(s.main.bt.at,today())>=7)&&s.events.filter(e=>e.date&&mv(e,1)!=null).length>=5){await step('backtest',()=>{s.main.bt=backtest(s);mark(pathMain(s.main.id));return s.main.bt.traded+' trades'});const tb=tuneBar(s);if(tb&&tb.to!=null)rep.tuned=tb}}
+    const studied=!low&&timeLeft()?await autoStudy(s,mode==='pre'?3:2,rep):[];
     processPending(s);recordLearning(s);
     const lq=lastQuote(s),rs=readyView(s);
     rep.stocks.push({id:s.main.id,name:s.main.name,
-      close:lq?{date:lq.id,close:num(lq.close),idx:num(lq.idx),prev:lastQ&&lastQ.id!==lq.id?{date:lastQ.id,close:num(lastQ.close),idx:num(lastQ.idx)}:null}:null,
+      close:(()=>{const r=rowsFor(s,'stock'),ix=new Map(rowsFor(s,'index'));const a=r[r.length-1],b=r[r.length-2];return a?{date:a[0],close:a[1],idx:ix.get(a[0])??null,prev:b?{date:b[0],close:b[1],idx:ix.get(b[0])??null}:null}:null})(),
       newNews:s.news.filter(n=>!newsBefore.has(n.id)).map(n=>({headline:n.headline,date:n.date,category:n.category,surprise:n.surprise,expected:n.expected,threat:n.threat,source:n.source,hs:!!n.hs})),
       opened:s.trades.filter(t=>t.auto&&!before.has(t.id)).map(t=>({date:t.date,headline:t.headline,sit:t.sit,v:t.v,strat:t.strat&&STRATS[t.strat.k]?STRATS[t.strat.k].name:null,counted:counted(t)})),
       scored:s.trades.filter(t=>t.auto&&t.status==='closed'&&!closedBefore.has(t.id)).map(t=>({date:t.date,headline:t.headline,sit:t.sit,move:t.move,raw:t.raw,vsIndex:!!t.vsIndex,pnl:t.pnl,win:t.win,counted:counted(t),optRet:t.optRet})),
