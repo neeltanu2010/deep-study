@@ -190,3 +190,9 @@ Repeated news counts once, and a day's price move is split among that day's item
 - At most 2 web searches in one call. Study runs once a week (up to 4 jobs); practice-stock news once a day, practice lessons once a week.
 - Daily spend limit: $0.50 by default (config `max_usd_day` in D1). When it is reached, new AI calls wait for the next day; prices, option data, filings and scoring go on. Calls from the open app count too.
 - The daily email shows the estimated money spent today and this month (`spend:YYYY-MM-DD` in config).
+
+## Your Claude plan first, the API second
+- Every 2 hours the Worker lists what the next runs will ask (table `asks`; no Claude call, no data change).
+- A scheduled Claude task on the owner's plan reads `asks` and writes its replies to `answers` before the 8:41 am and 4:04 pm runs.
+- A run uses a reply that is fresh (news: 4 hours, the rest: 30 hours) and asks the API only for what is missing. When the plan ends, the API does everything again; nothing to change.
+- Calls made from the open app, and the red team check of a trade made in the same run, always use the API.

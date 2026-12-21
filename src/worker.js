@@ -173,6 +173,8 @@ function setup(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS history (path TEXT NOT NULL, day TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, PRIMARY KEY (path, day))'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS chain (sym TEXT NOT NULL, day TEXT NOT NULL, spot REAL, lot INTEGER, iv REAL, pcr REAL, data TEXT NOT NULL, PRIMARY KEY (sym, day))'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS filings (id TEXT PRIMARY KEY, sym TEXT NOT NULL, at TEXT NOT NULL, title TEXT NOT NULL, link TEXT NOT NULL)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS asks (k TEXT PRIMARY KEY, slot TEXT NOT NULL, at TEXT NOT NULL, prompt TEXT NOT NULL)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS answers (k TEXT PRIMARY KEY, at TEXT NOT NULL, data TEXT NOT NULL, used TEXT)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, mode TEXT NOT NULL, ok INTEGER NOT NULL, email TEXT, report TEXT)'),
   ]).catch(e => { READY.delete(env.DB); throw e; }); READY.set(env.DB, ready); }
   return ready;
@@ -565,6 +567,7 @@ function buildMaster(rep, ctx) {
     const did = (rep.steps || []).map(([n, r]) => stepName[n] ? stepName[n] + (typeof r === 'number' ? ` (${r})` : '') : null).filter(Boolean);
     L.push(`- ${rep.catchup ? '11:47 pm (catch-up for the missed 4:04 pm run)' : '4:04 pm after the close'}: done${rep.minutes ? ` in ${rep.minutes} min` : ''}. ${rep.prices && rep.prices.length ? 'Price history: ' + rep.prices.join('; ') + '. ' : ''}${did.length ? 'Also: ' + [...new Set(did)].join(', ') + '. ' : ''}${s.studied && s.studied.length ? 'Studied: ' + s.studied.join('; ') + '.' : ''}`);
     if (rep.calls) L.push(`- Claude API today: ${(rep.calls.run || 0) + (dg.pre && dg.pre.calls ? dg.pre.calls.run || 0 : 0)} calls, ${rep.calls.searches || 0} web searches in this run; ${rep.calls.month} calls this month (limit ${rep.calls.cap}).`);
+    { const n = (rep.calls && rep.calls.plan || 0) + (dg.pre && dg.pre.calls && dg.pre.calls.plan || 0); L.push(n ? `- Your Claude plan answered ${n} question${n === 1 ? '' : 's'} today at no API cost.` : '- No answers came from your Claude plan today, so the Claude API was used.'); }
     if (rep.money) L.push(`- Claude money (estimate): ${usd(rep.money.today)} today of the ${usd(rep.money.limit)} daily limit, ${usd(rep.money.month)} this month.${rep.money.today >= rep.money.limit ? ' The limit was reached, so some work waits for tomorrow.' : ''} The exact bill is in the Claude Console.`);
     L.push('');
     // 4. news and trades (both runs)
@@ -726,6 +729,36 @@ function reportText(rep) {
   if (t.length > 800000) t = JSON.stringify({ mode: rep && rep.mode, error: rep && rep.error, truncated: true });
   return t;
 }
+/* ---------- answers from the owner's Claude plan ----------
+   A scheduled Claude task (paid by the plan, not the API) reads the open questions in 'asks', and writes its replies to 'answers'.
+   A run uses a fresh reply when there is one, and asks the API only when there is none. So when the plan ends, nothing breaks. */
+const ASK_SLOT = k => (k === 'news' || k === 'peers' || k.startsWith('red:') ? 'pre' : 'close'); // 'pre' questions are for both runs
+const parsePlan = t => { const a = String(t).indexOf('{'), b = String(t).lastIndexOf('}'); if (a < 0 || b <= a) return null; try { const o = JSON.parse(String(t).slice(a, b + 1)); return o && typeof o === 'object' ? o : null; } catch (e) { return null; } };
+async function planAnswers(env, newsHours) {
+  const out = new Map(), now = Date.now();
+  for (const x of (await env.DB.prepare('SELECT k, at, data FROM answers WHERE used IS NULL').all()).results || []) {
+    const age = (now - Date.parse(x.at)) / 3600e3, max = x.k === 'news' || x.k === 'peers' ? newsHours : 30; // old news replies are not used
+    if (!(age >= -0.1 && age <= max)) continue;
+    const o = parsePlan(x.data); if (o) out.set(x.k, { text: JSON.stringify(o), sources: [] });
+  }
+  return out;
+}
+// Works out what the next runs will ask, without calling Claude and without saving anything to the app's data.
+async function asksJob(env) {
+  await setup(env);
+  if ((await lockState(env)).busy) return { skipped: 'a run is going' };
+  const list = new Map(), db = await d1Db(env); let official = null;
+  try { official = await officialData(env, { n: 0 }); } catch (e) {}
+  const sample = async (prompt, opts = {}) => {
+    if (opts.key && typeof prompt === 'string') list.set(opts.key, prompt + (opts.domains ? `\n(Search only these sites: ${opts.domains.join(', ')})` : ''));
+    const e = new Error('question noted'); e.code = 'record'; throw e;
+  };
+  await runApp({ db, sample, mode: 'close', flags: { official, minutes: 2 } });
+  const at = new Date().toISOString();
+  await env.DB.batch([env.DB.prepare('DELETE FROM asks'), ...[...list].map(([k, p]) => env.DB.prepare('INSERT INTO asks (k, slot, at, prompt) VALUES (?, ?, ?, ?)').bind(k, ASK_SLOT(k), at, p))]);
+  await setCfg(env, 'asks_log', JSON.stringify({ at, n: list.size }));
+  return { asks: list.size };
+}
 const LOCK_MIN = 25; // a run can take 10 minutes plus one slow AI answer; a stale lock older than this is ignored
 async function lockState(env) { const v = (await cfg(env, 'lock')) || ''; const [t, owner] = v.split('|'); return { busy: !!t && Date.now() - Date.parse(t) < LOCK_MIN * 60e3, owner: owner || '' }; }
 
@@ -747,9 +780,12 @@ async function autoRun(env, mode, origin, job = {}) {
     const stop = (m, code) => { const e = new Error(m); e.code = code; return e; };
     const limit = await dayLimit(env), spentBefore = await spentToday(env);
     const overLimit = () => spentBefore + (ctr.usd || 0) >= limit;
+    const plan = await planAnswers(env, job.catchup ? 10 : 4).catch(() => new Map()), usedPlan = [];
     const sample = async (prompt, opts = {}) => {
+      // a fresh reply from the owner's Claude plan comes first: no API call, no cost
+      if (opts.key && plan.has(opts.key)) { const a = plan.get(opts.key); plan.delete(opts.key); usedPlan.push(opts.key); return a; }
       // once the credit has run out, the rest of the run does not keep calling (and failing)
-      if (billing) throw stop(billing, 'billing');
+      if (billing) throw stop(billing, usedPlan.length || plan.size ? 'budget' : 'billing');
       if (ctr.n >= AI_FETCH_LIMIT) throw stop(`This run reached its limit of ${AI_FETCH_LIMIT} requests to Claude; the rest waits for the next run.`, 'budget');
       if (overLimit()) throw stop(limitMsg(limit), 'budget');
       calls++;
@@ -765,16 +801,17 @@ async function autoRun(env, mode, origin, job = {}) {
     let prices = [];
     if (mode === 'close') { try { prices = await importPrices(db, ctr); } catch (e) { prices = ['price history import failed']; } }
     let official = null; try { official = await officialData(env, ctr); } catch (e) {}
-    const callsLeft = () => (billing || overLimit() ? 0 : Math.max(0, AI_FETCH_LIMIT - ctr.n));
+    const callsLeft = () => plan.size + (billing || overLimit() ? 0 : Math.max(0, AI_FETCH_LIMIT - ctr.n));
     try { rep = await runApp({ db, sample, mode, flags: { lowBudget: used >= cap, callsLeft, official, minutes: job.minutes || 0 } }); }
     finally {
       try { await setCfg(env, 'calls:' + month, used + calls); } catch (e) {}
       try { await addSpend(env, ctr.usd || 0); } catch (e) {}
     }
-    rep.prices = prices; rep.calls = { run: calls, ok: okCalls, month: used + calls, cap, requests: ctr.n, cheap: ctr.cheap || 0, ...tok };
+    rep.prices = prices; rep.calls = { run: calls, ok: okCalls, month: used + calls, cap, requests: ctr.n, cheap: ctr.cheap || 0, plan: usedPlan.length, ...tok };
     try { rep.money = { today: await spentToday(env), month: await spentMonth(env), limit, run: ctr.usd || 0 }; } catch (e) {} rep.minutes = +((Date.now() - Date.parse(at)) / 60000).toFixed(1);
     if (job.catchup) rep.catchup = true;
     rep.saved = await db.commit();
+    for (const k of usedPlan) await env.DB.prepare('UPDATE answers SET used = ? WHERE k = ?').bind(new Date().toISOString(), k).run();
     ok = 1;
     rep.credit = await creditCheck(env, billing, okCalls);
     if (mode === 'close') {
@@ -849,7 +886,7 @@ async function catchupRun(env, origin, job = {}) {
 
 // The automatic runs happen inside a Durable Object, which gets 30 seconds of computing per run even on the free plan
 // (a plain scheduled Worker gets only 10 ms there). Each run is started with an alarm, so Cloudflare retries it if it crashes.
-async function jobFor(env, mode, origin, job) { return mode === 'nightly' ? nightly(env) : mode === 'options' ? optionsJob(env) : mode === 'feeds' ? feedsJob(env) : mode === 'catchup' ? catchupRun(env, origin, job) : autoRun(env, mode, origin, job); }
+async function jobFor(env, mode, origin, job) { return mode === 'nightly' ? nightly(env) : mode === 'options' ? optionsJob(env) : mode === 'feeds' ? asksJob(env).then(r => (r && r.skipped ? feedsJob(env) : r)).catch(e => setCfg(env, 'asks_log', JSON.stringify({ at: new Date().toISOString(), error: String((e && e.message) || e).slice(0, 200) }))) : mode === 'catchup' ? catchupRun(env, origin, job) : autoRun(env, mode, origin, job); }
 const MODES = ['pre', 'close', 'nightly', 'catchup', 'options', 'feeds'];
 export class Runner {
   constructor(ctx, env) { this.ctx = ctx; this.env = env; }
@@ -929,7 +966,7 @@ export default {
       if (env.DB) { try { await setup(env); const g = async k => { const x = JSON.parse((await cfg(env, k)) || 'null'); return x; };
         // a data job (never a trading run) can be requested by writing config 'job_request' in the database, which only the owner can do
         const jr = await cfg(env, 'job_request'); if (['options', 'feeds'].includes(jr)) { await env.DB.prepare("DELETE FROM config WHERE k = 'job_request'").run(); await startJob(env, jr); }
-        feeds = { options: await g('opt_feed'), filings: await g('feed_log') }; } catch (e) {} }
+        feeds = { options: await g('opt_feed'), filings: await g('feed_log'), asks: await g('asks_log') }; } catch (e) {} }
       return json({ feeds, ok: true, ai: !!env.ANTHROPIC_API_KEY && !!env.APP_PASSWORD, web: true, key: !!env.ANTHROPIC_API_KEY, password: !!env.APP_PASSWORD, store: !!env.DB, auto: !!env.ANTHROPIC_API_KEY && !!env.DB, runner: !!env.RUNNER, archive: !!env.ARCHIVE, version: v ? { id: String(v.id || '').slice(0, 8), at: v.timestamp || '' } : null }); }
     if (url.pathname === '/api/ai' && request.method === 'POST') return handleAi(request, env);
     if (url.pathname === '/api/db' || url.pathname.startsWith('/api/backups')) {

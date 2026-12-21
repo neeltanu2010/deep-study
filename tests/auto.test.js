@@ -114,6 +114,27 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
   // run log
   const runs = await (await W.fetch(new Request('https://x.example/api/runs', { headers: { 'x-app-key': 'pw' } }), env)).json();
   ok(runs.runs.length === 15 && runs.runs.every(x => x.ok), 'run history kept (last ' + runs.runs.length + ')');
+  // answers from the owner's Claude plan: questions are worked out without calls or saves, replies are used first
+  { const dump = () => JSON.stringify(D1.raw.prepare('SELECT * FROM docs ORDER BY path').all()), b4 = dump(), n0 = calls.length;
+    { const x = JSON.parse(D1.raw.prepare("SELECT data FROM docs WHERE path='stocks/BSE'").get().data); delete x.peerNewsAt; delete x.studyWeek; delete x.calAt; put('stocks/BSE', x); }
+    const b5 = dump(); let jobP = null; const W2 = await import(path.join(dir, 'worker.mjs')); const store = new Map();
+    const R = new W2.Runner({ storage: { get: async k => store.get(k), put: async (k, v) => { store.set(k, v); }, delete: async k => { store.delete(k); }, setAlarm: async () => {} } }, env);
+    await R.fetch(new Request('https://runner/run?mode=feeds'));
+    const asks = D1.raw.prepare('SELECT k, slot, prompt FROM asks').all(), ks = asks.map(x => x.k);
+    ok(ks.includes('news') && ks.includes('peers') && ks.includes('cal') && asks.find(x => x.k === 'news').slot === 'pre', 'open questions listed for the plan: ' + ks.join(', '));
+    ok(calls.length === n0 && dump() === b5, 'listing the questions calls nobody and changes no data');
+    const say = (k, o, h = 0) => D1.raw.prepare('INSERT OR REPLACE INTO answers (k, at, data, used) VALUES (?, ?, ?, NULL)').run(k, new Date(Date.now() - h * 3600e3).toISOString(), typeof o === 'string' ? o : JSON.stringify(o));
+    say('news', { items: [{ published: D, time: '20:10', headline: 'Plan found: exchange levy on brokers scrapped', category: 'sebi', summary: 'x', surprise: 'positive', expected: { dir: 'up', low: 1, high: 4, horizon: '1 week', conf: 'medium', why: 'x' }, source: 'https://example.com/p' }] });
+    say('peers', 'not json'); say('cal', { events: [{ date: '2027-02-02', name: 'Plan event', category: 'other', why: 'x' }] }, 2);
+    D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('max_usd_day','0')").run();
+    r = await run('close'); const s3 = r.report.stocks[0];
+    ok(r.ok && calls.length === n0 && r.report.calls.plan === 2 && /levy on brokers/.test(JSON.stringify(s3.newNews)), 'plan replies used with no API call at all (' + r.report.calls.plan + ')');
+    ok(/Your Claude plan answered 2 questions/.test(mails[mails.length - 1].text) && !(r.report.errors || []).length, 'email says so, no errors ' + JSON.stringify(r.report.errors));
+    ok(D1.raw.prepare('SELECT COUNT(*) n FROM answers WHERE used IS NOT NULL').get().n === 2, 'used replies are marked, so never used twice');
+    D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('max_usd_day','1000')").run();
+    say('news', { items: [] }, 9); r = await run('close');
+    ok(calls.length > n0 && r.report.calls.plan === 0, 'old news reply ignored: the API is asked instead');
+  }
   // money: the daily limit stops new AI calls, and the email shows the spend
   D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('max_usd_day','0')").run();
   const nCalls = calls.length; r = await run('close');
