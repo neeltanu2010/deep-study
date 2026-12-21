@@ -98,6 +98,7 @@ const iso = t => new RD(t).toISOString().slice(0, 10);
   ok(m.playbooks[0].result && m.playbooks[0].result.k === 'good', 'playbook checked after the result: next day ' + (m.playbooks[0].result || {}).m1 + '%, the good case');
   ok(tools.some(([p, tl]) => /official monthly numbers/.test(p) && tl && tl[0].allowed_domains.includes('bseindia.com')), 'monthly volumes are searched on official sites only');
   ok(all('stocks/MCX/trades')[0].status === 'closed', 'the practice trade is scored with its own prices');
+  { const wr = (await run('close')).report, x = wr.stocks[0].lab.wins, g = n => x.find(z => z.name === n); ok(g('BSE paper trades').n === 1 && g('BSE and practice together').n === 2 && g('BSE options at real prices').win === 0 && g('BSE options at real prices').loss === 1 && /CUMULATIVE WIN RATE/.test(wr.email.text) && /0% \(0 won, 1 lost\)/.test(wr.email.text), 'cumulative win rate counts wins and losses, in the app and the email: ' + JSON.stringify(x.map(z => z.rate))); }
   // owner's request flag starts a data job from the status page, and only a data job
   D1.raw.prepare("INSERT OR REPLACE INTO config (k,v) VALUES ('job_request','close')").run(); const n0 = D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n;
   let st = await (await W.fetch(new Request('https://x.example/api/status'), env)).json(); ok(st.feeds.options.days > 10 && D1.raw.prepare('SELECT COUNT(*) n FROM runs').get().n === n0, 'status shows the feeds and never starts a trading run');

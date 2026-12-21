@@ -513,6 +513,7 @@ function buildMaster(rep, ctx) {
       if (s.scoreTrend && s.scoreTrend.length > 1) L.push('Last days: ' + s.scoreTrend.map(x => `${fmtDay(x.date).slice(0, -5)} ${x.score}`).join(' > ') + '.');
       L.push('');
     }
+    if (s.lab && s.lab.wins) { L.push('CUMULATIVE WIN RATE (since the start, after costs)'); s.lab.wins.forEach(x => L.push(`- ${x.name}: ${x.rate == null ? 'no finished trade yet' : `${x.rate}% (${x.win} won, ${x.loss} lost)`}.`)); L.push(''); }
     // 2. price
     L.push('PRICE TODAY');
     if (s.close && s.close.date === rep.day) {
