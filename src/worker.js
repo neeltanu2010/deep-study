@@ -446,6 +446,16 @@ function buildMaster(rep, ctx) {
     if (v.bh) L.push(`- Buy and hold since the first trade: ${sgn(v.bh.pct)}.`);
     if (v.verdict) L.push('- ' + v.verdict.text);
     L.push('');
+    // 5b. fund desk
+    if (s.fund) {
+      const f = s.fund, k = f.book;
+      L.push(`FUND DESK (paper money, ${f.passed} of ${f.tests.length} fund tests passed)`);
+      L.push(`- Paper book: Rs ${k.eq.toLocaleString('en-IN')} (${sgn(k.ret)}), ${k.dd.toFixed(1)}% below its peak.`);
+      f.tests.forEach(([t, yes, d]) => L.push(`- ${yes ? 'PASS' : 'not yet'}: ${t} (${d})`));
+      if (f.opt) L.push(`- Option prices: implied volatility ${f.opt.iv.toFixed(0)}%, recent real moves ${f.opt.rv.toFixed(0)}%. ${f.opt.text}`);
+      f.open.forEach(t => L.push(`- Open bet: ${t.sit === 'up' ? 'long' : 'short'} ${t.size}% of the book, ${t.risk}% at risk, ${Math.round(t.p * 100)}% sure: ${t.headline}${t.red ? `\n  Red team (${Math.round(t.red.p * 100)}% sure): ${t.red.why}` : ''}`));
+      L.push('');
+    }
     // 6. learning
     L.push('WHAT IT LEARNED TODAY');
     const dE = (t.events || 0) - (b.events || 0);

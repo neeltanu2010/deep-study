@@ -498,6 +498,7 @@ function openDecision(s,n){if(s.trades.some(t=>t.auto&&t.newsId===n.id))return n
   const late=nowMs()>=reactStart(n.date);const same=!late&&d.sit!=='skip'&&s.trades.some(t=>t.auto&&t.date===n.date&&t.sit!=='skip'&&counted(t));
   const ls=latestSnap(s),siv=ls&&num(ls.atmIv)&&daysBetween(String(ls.asOf||ls.at||'').slice(0,10),today())<=30&&num(ls.atmIv)>=8&&num(ls.atmIv)<=150?num(ls.atmIv):null;
   const t={id:uid(),auto:true,at:today(),made:new Date().toISOString(),same,date:n.date,newsId:n.id,headline:n.headline,category:n.category,surprise:n.surprise,v:d.v,parts:d.parts,contrib:d.contrib,thr:d.thr,hz:d.hz,sit:d.sit,strat:d.strat,conf:d.conf,status:'open',late,iv:siv||num(s.main.auto.iv)||35,ivSrc:siv?'market':'setting',crush:num(s.main.auto.crush)??30,cost:num(s.main.auto.cost)??0.1};
+  if(counted(t)){const z=fundSize(s,d,d.hz);if(z)Object.assign(t,z)}
   s.trades.unshift(t);mark(pathItem(s.main.id,'trades',t.id));return t}
 function resolveDecisions(s){let k=0;s.trades.filter(t=>t.auto&&t.status==='open').forEach(t=>{const n=s.news.find(x=>x.id===t.newsId);if(!n||!usable(n.actual))return;if(n.actual.src==='ai'&&daysBetween(n.date||today(),today())<14)return;const h=HZ[t.hz]||HZ['1w'];const mH=mvA(n.actual,h.d),raw=n.actual['m'+h.d]??null,m1=n.actual.m1??null;if(mH==null)return;
   const dir=t.sit==='up'?1:t.sit==='down'?-1:0,cost=dir?(num(t.cost)??0.1):0;t.move=mH;t.raw=raw;t.vsIndex=n.actual['a'+h.d]!=null;t.pnl=+(dir*mH-cost).toFixed(3);t.win=t.sit==='skip'?Math.abs(mH)<t.thr:t.pnl>0;
@@ -657,7 +658,7 @@ function renderBrain(){const v=$('#v-brain'),s=cur();if(!s){v.innerHTML='';retur
   v.innerHTML=`${readyHTML(s)}<h2>How the app learns</h2>
   <div class="steps"><div><b>1. Cues</b>Each event is broken into cues: type, surprise, crowd mood, macro regime, run-up before it, and what the AI said.</div><div><b>2. Predict</b>Three voices predict the move: the AI (calibrated), the brain (learned cue weights) and plain history. Better track record = bigger say.</div><div><b>3. Decide</b>If the blended move beats your conviction bar it takes a paper trade and picks an option strategy; if not, it stands aside.</div><div><b>4. Score</b>When the real move is known, every decision and every strategy is scored, wins and mistakes alike.</div><div><b>5. Learn</b>Prediction error updates each cue (Rescorla–Wagner rule), AI calibration and strategy win rates. Big misses ask you for a lesson.</div></div>
   <div class="kv"><div><span>Events learned from</span><b>${b.n}</b></div><div><span>Brain error (recent half)</span><b>${b.mae!=null?'±'+b.mae.toFixed(1)+'%':'—'}</b></div><div><span>Better than guessing “no move”</span><b class="${cls(beat)}">${beat!=null?beat+'%':'—'}</b></div><div><span>AI direction hit rate</span><b>${cal.rate!=null?cal.rate+'%':'—'}</b></div><div><span>AI size calibration</span><b>${cal.n>=3?'×'+cal.k.toFixed(2):'—'}</b></div><div><span>Live paper win rate</span><b>${ls.rate!=null?ls.rate+'%':'—'}</b></div><div><span>Live paper P&L (sum of % moves)</span><b class="${cls(ls.pnl)}">${ls.closed?pct(ls.pnl):'—'}</b></div></div>
-  ${baselineHTML(s)}${learnHTML(s)}
+  ${fundHTML(s)}${baselineHTML(s)}${learnHTML(s)}
   <h2>Win rate over time</h2><p class="mute sm">Each point is a scored paper decision, in date order. A rising line means the app is getting better.</p>
   <div class="seg">${[['live','Live decisions'],['bt','Backtest']].map(([k,l])=>`<button data-act="decF" data-v="${k}" class="${UI.decF===k?'on':''}">${l}</button>`).join('')}</div>
   <svg class="ch" id="winCh" height="220"></svg><div class="key"><span><i></i>Cumulative win rate</span><span><i class="b"></i>Last 10 decisions</span><span><i class="r"></i>Cumulative P&L (right scale)</span></div><p class="sm mute" id="winNote"></p>
@@ -1168,7 +1169,7 @@ const weekday=d=>{const x=new Date(d+'T12:00:00Z').getUTCDay();return x>0&&x<6};
 function readyView(s){const r=readyScore(s),log=s.main.learnLog||[],prev=log.filter(x=>x.date<today()).slice(-1)[0];
   const wd=weekday(today()),score=prev&&prev.score!=null?(wd?+(prev.score+STEP*(r.score-prev.score)).toFixed(1):prev.score):r.score;
   let streak=score>=90&&wd?1:0;if(score>=90)for(let i=log.length-1;i>=0;i--){if(log[i].date===today()||!weekday(log[i].date))continue;if((log[i].score??0)>=90)streak++;else break}
-  const level=score>=90?(streak>=10?'Ready by its own test':'90+ reached; must hold for 10 trading days'):score>=75?'Nearly ready':score>=50?'Promising, not proven':score>=25?'Learning':'Early learning';
+  const level=score>=90?(streak>=10?(fundView(s).tests.every(t=>t[1])?'Ready by its own test':'90+ held, but not all fund tests are passed'):'90+ reached; must hold for 10 trading days'):score>=75?'Nearly ready':score>=50?'Promising, not proven':score>=25?'Learning':'Early learning';
   const moves=prev&&Array.isArray(prev.parts)?r.parts.map(p=>{const o=prev.parts.find(x=>x[0]===p.name);return{name:p.name,d:+(p.pts-(o?o[1]:0)).toFixed(1)}}).filter(x=>Math.abs(x.d)>=0.1).sort((a,b)=>Math.abs(b.d)-Math.abs(a.d)):[];
   return{score,raw:r.score,parts:r.parts,level,streak,moves,prev:prev?{date:prev.date,score:prev.score}:null,trades:r.trades}}
 function readyHTML(s){const r=readyView(s),d=r.prev&&r.prev.score!=null?+(r.score-r.prev.score).toFixed(1):null;
@@ -1178,6 +1179,45 @@ function readyHTML(s){const r=readyView(s),d=r.prev&&r.prev.score!=null?+(r.scor
 function drawScore(){const s=cur();if(!s)return;const log=(s.main.learnLog||[]).filter(x=>x.score!=null);
   lineChart($('#scoreCh'),[{pts:log.map(x=>x.score),cls:'l1'},{pts:log.map(x=>x.raw??x.score),cls:'l2'}],{y0:0,y1:100,ref:90,x0:log[0]?fmtD(log[0].date):'',x1:log.length?fmtD(log[log.length-1].date):'',empty:'The line draws from the second day. Today: '+readyView(s).score+'/100'});
   const n=$('#scoreNote');if(n)n.textContent=log.length>1?`${log.length} days · started at ${log[0].score} · now ${log[log.length-1].score} · solid = cumulative score, second line = each day's measured score, dashed = 90 (ready)`:''}
+
+/* ---------- FUND DESK: the habits of professional funds, on paper ----------
+   1 sizing by risk (small until the edge is proven, then quarter Kelly)   2 drawdown rules   3 probability on every call, Brier score
+   4 information coefficient x breadth   5 chance the edge is real (deflated Sharpe ratio)   6 option price check   7 red team.
+   It adds a layer on top of the paper trades: it never changes the direction, the scoring or what the app learns. */
+const FUND={cap:1000000,learn:0.25,max:1,maxPos:20,soft:5,hard:10};
+const ninv=p=>{let a=-8,b=8;for(let i=0;i<60;i++){const m=(a+b)/2;if(ncdf(m)<p)a=m;else b=m}return(a+b)/2};
+const sdOf=a=>{if(a.length<2)return null;const m=mean(a);return Math.sqrt(a.reduce((t,x)=>t+(x-m)**2,0)/(a.length-1))};
+function volOf(s,n){const r=rowsFor(s,'stock').slice(-(n+1));if(r.length<Math.min(n,20)+1)return null;return sdOf(r.slice(1).map((x,i)=>Math.log(x[1]/r[i][1])*100))} // % a day
+const fairClosed=s=>s.trades.filter(t=>counted(t)&&t.status==='closed'&&t.sit!=='skip'&&num(t.pnl)!=null).sort((a,b)=>String(a.closed||a.date).localeCompare(String(b.closed||b.date))||String(a.date).localeCompare(String(b.date)));
+function fundBook(s){let eq=FUND.cap,peak=eq,maxDD=0;const curve=[];fairClosed(s).filter(t=>num(t.size)>0).forEach(t=>{const g=FUND.cap*t.size/100*t.pnl/100;eq+=g;peak=Math.max(peak,eq);maxDD=Math.max(maxDD,(1-eq/peak)*100);curve.push({date:t.closed||t.date,eq:Math.round(eq)})});return{eq:Math.round(eq),ret:(eq/FUND.cap-1)*100,dd:(1-eq/peak)*100,maxDD,curve,n:curve.length}}
+// decided when the trade is made and stored on it, so later results can never change an old bet
+function fundSize(s,d,hz){if(d.sit==='skip'||d.v==null)return null;const dv=volOf(s,60)||2.5,wk=dv*Math.sqrt(HZ[hz].d),b=brain(s),err=Math.max(wk,1.25*((b.maeH&&b.maeH[HZ[hz].d])||0));
+  const p=clamp(ncdf(Math.abs(d.v)/err),0.5,0.9),tr=fairClosed(s).map(t=>t.pnl),n=tr.length,mu=n?mean(tr):0,sd=sdOf(tr)||0;let risk=FUND.learn,why='learning size until 30 fair trades are scored';
+  if(n>=30&&sd>0){const k=mu/(sd*sd)*100*(n/(n+30));if(k>0){risk=clamp(0.25*k*wk,0.1,FUND.max);why='quarter Kelly on its own record, shrunk for the small sample'}else{risk=0.1;why='no edge in its record yet: smallest size'}}
+  const bk=fundBook(s);if(bk.dd>=FUND.hard){risk=Math.min(risk,0.1);why='book is down 10% or more from its peak: smallest size'}else if(bk.dd>=FUND.soft){risk/=2;why+='; halved because the book is down 5% or more from its peak'}
+  return{p:+p.toFixed(3),size:+Math.min(FUND.maxPos,risk/wk*100).toFixed(1),risk:+risk.toFixed(2),sizeWhy:why}}
+function fundView(s){const tr=fairClosed(s),x=tr.map(t=>t.pnl),n=x.length,m=n?mean(x):0,sd=sdOf(x),sr=sd?m/sd:0,bk=fundBook(s);
+  // skill: do bigger forecasts go with bigger moves? (all fair decisions, also the ones it skipped)
+  const f=s.trades.filter(t=>counted(t)&&t.status==='closed'&&num(t.v)!=null&&num(t.move)!=null);let ic=null;if(f.length>=10){const a=f.map(t=>+t.v),b=f.map(t=>+t.move),ma=mean(a),mb=mean(b),sa=sdOf(a),sb=sdOf(b);if(sa&&sb)ic=a.reduce((t,v,i)=>t+(v-ma)*(b[i]-mb),0)/(a.length-1)/sa/sb}
+  const span=f.length>1?Math.max(30,daysBetween(f.map(t=>t.date).sort()[0],today())):null,breadth=span?f.length/span*365:null;
+  // chance that the true edge is above zero, after allowing for how many settings the app has tried on past data
+  let real=null;if(n>=10&&sd){const z=x.map(v=>(v-m)/sd),sk=mean(z.map(v=>v**3)),ku=mean(z.map(v=>v**4)),N=1+4*((s.main.auto.tuneLog||[]).length),g=0.5772;const sr0=N>1?Math.sqrt(1/(n-1))*((1-g)*ninv(1-1/N)+g*ninv(1-1/(N*Math.E))):0;const den=1-sk*sr+(ku-1)/4*sr*sr;if(den>0)real=ncdf((sr-sr0)*Math.sqrt(n-1)/Math.sqrt(den))*100}
+  const hit=t=>((t.sit==='up'?1:-1)*num(t.move)>0?1:0),pr=tr.filter(t=>num(t.p)!=null&&num(t.move)!=null),brier=pr.length?mean(pr.map(t=>(t.p-hit(t))**2)):null,said=pr.length?mean(pr.map(t=>t.p))*100:null,got=pr.length?mean(pr.map(hit))*100:null;
+  const rt=pr.filter(t=>t.red&&num(t.red.p)!=null),red=rt.length?{n:rt.length,brier:mean(rt.map(t=>(t.red.p-hit(t))**2)),app:mean(rt.map(t=>(t.p-hit(t))**2))}:null;
+  const v20=volOf(s,20),v60=volOf(s,60),Y=Math.sqrt(252),ls=latestSnap(s),iv=ls&&num(ls.atmIv)>=8&&num(ls.atmIv)<=150&&daysBetween(String(ls.asOf||ls.at||'').slice(0,10),today())<=14?num(ls.atmIv):null,rv=v20&&v60?(v20+v60)/2*Y:null,r=iv&&rv?iv/rv:null;
+  const opt=r==null?null:{iv,rv,ratio:r,text:r>1.2?'Options are expensive: buyers pay extra, so spreads suit better than plain calls or puts.':r<0.9?'Options are cheap compared with recent moves: buying options costs less than usual.':'Options are priced about fairly.'};
+  const vs=baselines(s),tests=[['50 or more fair trades scored',n>=50,String(n)],['Beats the simple rules',vs.verdict.code==='beating',vs.verdict.code==='early'?'too early':vs.verdict.code],['95%+ chance the edge is real, not luck',real!=null&&real>=95,real==null?'needs 10 trades':real.toFixed(0)+'%'],['Forecast skill (IC) of 0.05 or more',ic!=null&&f.length>=50&&ic>=0.05,ic==null?'needs 10 decisions':ic.toFixed(2)+' on '+f.length],['Honest probabilities (Brier below 0.25)',brier!=null&&pr.length>=30&&brier<0.25,brier==null?'none scored yet':brier.toFixed(3)+' on '+pr.length],['Worst fall of the paper book under 10%',bk.n>=30&&bk.maxDD<FUND.hard,bk.n?bk.maxDD.toFixed(1)+'%':'no sized trades yet']];
+  return{n,ic,breadth,ir:ic!=null&&breadth?ic*Math.sqrt(breadth):null,real,brier,said,got,red,opt,book:bk,tests,passed:tests.filter(t=>t[1]).length}}
+function fundHTML(s){const v=fundView(s),b=v.book,op=s.trades.filter(t=>counted(t)&&t.status==='open'&&num(t.size)>0),rs=n=>'₹'+Math.round(n).toLocaleString('en-IN');
+  return `<h2>Fund desk</h2><p class="mute sm">Rules that professional funds use, tested on paper money. The app must pass all ${v.tests.length} tests before it can call itself ready.</p>
+  <div class="kv"><div><span>Paper book (started at ${rs(FUND.cap)})</span><b class="${cls(b.ret)}">${rs(b.eq)}</b></div><div><span>Below its peak now</span><b>${b.dd.toFixed(1)}%</b></div><div><span>Chance the edge is real</span><b>${v.real==null?'—':v.real.toFixed(0)+'%'}</b></div><div><span>Forecast skill (IC)</span><b>${v.ic==null?'—':v.ic.toFixed(2)}</b></div><div><span>Said / got right</span><b>${v.said==null?'—':v.said.toFixed(0)+'% / '+v.got.toFixed(0)+'%'}</b></div></div>
+  ${v.tests.map(([t,k,d])=>`<div class="gate"><span class="${k?'ok':'no'}">${k?'✓':'✕'}</span><span>${esc(t)}</span><span class="sm mute">${esc(d)}</span></div>`).join('')}
+  ${v.opt?`<p class="sm"><b>Option prices:</b> implied volatility ${v.opt.iv.toFixed(0)}% against ${v.opt.rv.toFixed(0)}% in recent real moves. ${esc(v.opt.text)}</p>`:''}${v.red?`<p class="sm"><b>Red team:</b> on ${v.red.n} trades its error score is ${v.red.brier.toFixed(3)}, the app's is ${v.red.app.toFixed(3)} (lower is better).</p>`:''}
+  ${op.length?`<p class="sm"><b>Open paper bets:</b></p>${op.slice(0,8).map(t=>`<p class="sm">${esc(t.sit==='up'?'Long':'Short')} ${t.size}% of the book (${t.risk}% at risk, ${Math.round(t.p*100)}% sure): ${esc(t.headline)}${t.red?`<br><span class="mute">Red team (${Math.round(t.red.p*100)}% sure): ${esc(t.red.why)}</span>`:''}</p>`).join('')}`:''}
+  <p class="sm mute">Sizes: ${FUND.learn}% of the book at risk while learning, then a quarter of the Kelly size, never above ${FUND.max}%. Halved when the book is ${FUND.soft}% below its peak, smallest size at ${FUND.hard}%.</p>`}
+// a second AI opinion argues AGAINST each new fair trade. It is only recorded, so we learn over time whether it is worth listening to
+async function redTeam(s,t){const n=s.news.find(x=>x.id===t.newsId)||{};const r=await ai(`You are the risk officer of a fund. A trader wants to go ${t.sit==='up'?'LONG':'SHORT'} on ${who(s.main)} for ${HZ[t.hz].label}, measured against the ${s.main.index||'Nifty 50'}.\nReason: ${t.headline}. ${n.summary||''}\nArgue against the trade: what is already priced in, what could go wrong, how often such news leads nowhere. Then give your honest probability that the trade's direction is right (0.5 = coin flip). Use only what is written here and general knowledge.\n${ONLYJSON} {"p":0.5,"why":"one or two short sentences, the strongest argument against"}`,{web:false});
+  const p=num(r.data&&r.data.p);if(p==null||p<0||p>1)throw new Error('no red team answer');t.red={p:+p.toFixed(2),why:String(r.data.why||'').slice(0,300)};mark(pathItem(s.main.id,'trades',t.id));return t.red}
 
 /* ---------- the app studies by itself: one web-research job at a time (used by the automatic runs) ---------- */
 const manualTasks=()=>MODS.flatMap(([mod,tasks])=>tasks.filter(t=>!t[2]).map(([id,label])=>({id,label,mod})));
@@ -1249,6 +1289,7 @@ async function autoRun(mode){const rep={mode,at:new Date().toISOString(),day:tod
     if(mode==='close'&&!(hasToday('stock')&&hasToday('index'))&&!(feedDone('stock')&&feedDone('index')))await step('prices',()=>fetchQuotes(()=>{}));
     await step('news',()=>fetchNews(()=>{}));
     processPending(s);
+    if(!low)for(const t of s.trades.filter(t=>counted(t)&&t.status==='open'&&t.sit!=='skip'&&num(t.p)!=null&&!t.red&&nowMs()<reactStart(t.date)).slice(0,2))if(timeLeft())await step('red team',()=>redTeam(s,t).then(()=>1));
     if(mode==='close'){
       const left=s.news.filter(n=>!n.actual&&n.status!=='dismissed'&&daysBetween(n.date||today(),today())>=4&&!seriesCovers(s,n.date)).sort(byDate).slice(0,2);
       for(const n of left)if(timeLeft())await step('outcome',()=>aiOutcome(s,n,()=>{}));
@@ -1271,6 +1312,7 @@ async function autoRun(mode){const rep={mode,at:new Date().toISOString(),day:tod
       newLessons:s.news.filter(n=>len(n.lesson)&&!lessonsBefore.has(n.id)).map(n=>({headline:n.headline,lesson:n.lesson,why:n.postmortem||''})),
       allLessons:[...new Set([...s.news.filter(n=>len(n.lesson)).map(n=>n.lesson),...s.events.filter(e=>len(e.lesson)&&!e.fromNews).map(e=>e.lesson)])].slice(-5),
       studied,ready:{score:rs.score,raw:rs.raw,level:rs.level,streak:rs.streak,parts:rs.parts,moves:rs.moves,prev:rs.prev},mastery:mastery(s),
+      fund:(()=>{const v=fundView(s);return{...v,book:{...v.book,curve:undefined},open:s.trades.filter(t=>counted(t)&&t.status==='open'&&num(t.size)>0).slice(0,6).map(t=>({headline:t.headline,sit:t.sit,size:t.size,risk:t.risk,p:t.p,red:t.red||null}))}})(),
       scoreTrend:(s.main.learnLog||[]).slice(-7).map(x=>({date:x.date,score:x.score})),
       allTime:(()=>{const au=s.trades.filter(t=>t.auto),sc=au.filter(t=>counted(t)&&t.status==='closed'&&t.sit!=='skip');return{since:s.main.created||((s.main.learnLog||[])[0]||{}).date||'',news:s.news.length,events:s.events.length,made:au.length,fair:au.filter(t=>counted(t)).length,scored:sc.length,wins:sc.filter(t=>t.win).length,lessons:s.news.filter(n=>len(n.lesson)).length+s.events.filter(e=>len(e.lesson)&&!e.fromNews).length,quizzes:(s.main.quiz||[]).length}})(),
       live:liveStats(s),vs:baselines(s),learnToday:(s.main.learnLog||[]).slice(-1)[0]||null,learnBefore:(s.main.learnLog||[]).filter(x=>x.date<today()).slice(-1)[0]||null,

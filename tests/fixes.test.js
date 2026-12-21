@@ -85,6 +85,7 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   x = await run('close');
   ok(x.report.credit === 'back' && /working again/.test(x.report.email.text), 'credit back in the 8:41 run: the evening email still says it works again');
   ok(x.report.calls.requests != null, 'the report counts outside requests');
+  ok(/FUND DESK/.test(x.report.email.text) && /SCORECARD/.test(x.report.email.text) && /READINESS SCORE/.test(x.report.email.text), 'the daily email has the fund desk and keeps its other sections');
 
   // ---------- the app's own rules, through the headless engine ----------
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fx2-')), ENGINE = path.join(__dirname, '..', 'tools', 'engine.js');
@@ -114,6 +115,18 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   const lg = b.main.learnLog[b.main.learnLog.length - 1];
   ok(lg && lg.aiN >= 3 && lg.aiScale < 0.8, 'AI size calibrated on the move versus the index (scale ' + (lg && lg.aiScale) + '; on plain moves it would be about 1.5)');
 
+  // fund desk: size and probability are fixed when a fair trade is made; the tests are strict with a short record
+  const wig = quotes.map(([d, q], i) => [d, { ...q, close: +(q.close * (1 + 0.02 * Math.sin(i * 2))).toFixed(2) }]);
+  const win = (n, f) => Array.from({ length: n }, (_, i) => ['w' + i, { auto: true, newsId: 'z' + i, headline: 'h', date: days[i % 50], at: days[0], made: '2026-01-01T00:00:00Z', closed: days[Math.min(59, i % 50 + 5)], status: 'closed', sit: 'up', hz: '1w', thr: 0.5, v: 2 + (i % 3), move: f(i) + 0.1, pnl: f(i), win: f(i) > 0, p: 0.6, size: 5, risk: 0.25, late: false }]);
+  const evs = [0, 6, 12, 18].map(i => ['v' + i, { date: days[i], title: 'Volumes ' + i, category: 'volumes', surprise: 'positive', m1: 3, m5: 6, m20: 8, src: 'manual' }]);
+  const fnd = (name, trades) => { const o = eng(days[58] + 'T11:00:00Z', { 'stocks': wr(name + 's', [['BSE', main]]), 'stocks/BSE/news': wr(name + 'n', [N('fresh', { date: days[59], fetched: days[58] })]), 'stocks/BSE/quotes': wr(name + 'q', wig.slice(0, 59)), 'stocks/BSE/events': wr(name + 'e', evs), 'stocks/BSE/trades': wr(name + 't', trades) }, name); ok(!o.pageErrors.length, 'fund desk: no page errors ' + JSON.stringify(o.pageErrors).slice(0, 200)); return JSON.parse(fs.readFileSync(path.join(tmp, name, 'backup-after.json'))).stocks.BSE.trades.find(t => t.newsId === 'fresh'); };
+  const f0 = fnd('f0', []), f1 = fnd('f1', win(40, i => (i % 5 < 3 ? 2 : -2.2))), f2 = fnd('f2', win(40, i => (i % 5 < 2 ? 2 : -2.2))), f3 = fnd('f3', win(25, () => -12));
+  console.log('     sizes:', [f0, f1, f2, f3].map(t => JSON.stringify({ sit: t.sit, p: t.p, size: t.size, risk: t.risk })).join(' '));
+  ok(f0.risk === 0.25 && f0.p >= 0.5 && f0.p <= 0.9 && f0.size > 0 && f0.size <= 20, 'learning size: 0.25% of the book at risk, with a probability');
+  ok(f1.risk > 0.1 && f1.risk <= 1, 'a good record earns a quarter-Kelly size, never above 1%');
+  ok(f2.risk === 0.1, 'a losing record gets the smallest size');
+  ok(f3.risk === 0.1 || f3.risk === 0.125, 'a falling book cuts the size');
+
   // backtest: events one day apart, next day always -1% but the week always +5% (versus the index): trading the week,
   // it must learn the week (and only from weeks already over)
   const ev = days.slice(0, 40).map((d, i) => ['e' + i, { date: d, title: 'Event ' + i, category: 'volumes', surprise: 'positive', m1: -1, m5: 5, m20: 6, src: 'manual' }]);
@@ -133,6 +146,8 @@ const at = iso => { OFF = RD.parse(iso) - RD.now(); };
   const bt = w.__deepstudy.state().stocks.BSE.main.bt;
   ok(bt && bt.rows.length && bt.rows.every(z => z.v > 0), 'backtest forecasts the week it trades (all ' + (bt && bt.rows.length) + ' forecasts positive)');
   ok(bt && bt.rows[0].date >= '2026-10-10', 'backtest learns only from weeks already over (first event 1 Oct, first forecast ' + (bt && bt.rows[0].date) + ')');
+  w.location.hash = 'brain'; await new Promise(r => setTimeout(r, 50));
+  ok(/Fund desk/.test(w.document.querySelector('#v-brain').textContent) && /Is it better than simple rules/.test(w.document.querySelector('#v-brain').textContent) && /Learning diary|How the app learns/.test(w.document.querySelector('#v-brain').textContent), 'the Fund desk is added and the older sections are still there');
   dom.window.close();
 
   console.log('\nERRORS:', errors.length); process.exit(errors.length ? 1 : 0);

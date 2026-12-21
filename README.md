@@ -158,3 +158,13 @@ The Worker runs the app's own code by itself (`src/app.gen.js` is generated from
 - **Email**: every Friday the daily master email has a full copy attached (`.json.gz`). Setup → Backup can restore from that file.
 - Expected growth is about 100–150 MB a year in total, split over two databases of 500 MB each on the free plan, so 3+ years fit with room to spare. The weekly email shows storage used and warns above 400 MB.
 - Cloudflare's own D1 Time Travel adds point-in-time recovery for the last 7 days (30 on Workers Paid).
+
+## Fund desk (rules professional funds use, on paper money)
+Added on top of the paper trades; it never changes a trade's direction, its scoring or what the app learns.
+- **Size by risk**: 0.25% of a Rs 10 lakh paper book at risk until 30 fair trades are scored, then a quarter of the Kelly size (shrunk for a small sample), never above 1%. Saved on the trade when it is made.
+- **Drawdown rules**: half size at 5% below the peak, smallest size at 10%.
+- **Probabilities**: every call carries one, scored with the Brier score.
+- **Skill**: information coefficient and breadth (Grinold and Kahn); chance the edge is real from the deflated Sharpe ratio (Bailey and Lopez de Prado).
+- **Option prices**: implied volatility against recent real volatility.
+- **Red team**: a second AI opinion argues against each new fair trade; recorded and scored, not obeyed.
+- **Six fund tests** must all pass, besides a readiness score of 90+ for 10 weekdays, before the app calls itself ready.
