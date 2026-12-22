@@ -196,3 +196,10 @@ Repeated news counts once, and a day's price move is split among that day's item
 - A scheduled Claude task on the owner's plan reads `asks` and writes its replies to `answers` before the 8:41 am and 4:04 pm runs.
 - A run uses a reply that is fresh (news: 4 hours, the rest: 30 hours) and asks the API only for what is missing. When the plan ends, the API does everything again; nothing to change.
 - Calls made from the open app, and the red team check of a trade made in the same run, always use the API.
+
+## What the app knows before each trade
+
+- **Run-up:** the move over the 20 trading days that ended before the news, also against the index. The same rule is used for past events and for new trades. No price from the reaction day or later is used. If the long price history is missing, NSE's closing prices from the option file fill in.
+- **Size of the surprise:** actual number against the expected number, worked out by the app. When no analyst number exists (for example a SEBI rule), Claude's own 0 to 3 mark is used. Past results are filled in by the weekly study.
+- **Analyst numbers:** the last saved numbers that are not empty go into the news question.
+- **Option prices:** each trade compares the app's expected move with the move option prices allow. If a strategy costs too much, the best-priced one is used, or none.

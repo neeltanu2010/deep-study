@@ -400,13 +400,15 @@ async function yahooRows(sym, ctr) {
   }
   return null;
 }
-async function importPrices(db, ctr) {
+// the last weekday before today (a holiday only means one extra look)
+const lastWorkday = () => { const t = new Date(indiaDay() + 'T12:00:00Z'); do t.setUTCDate(t.getUTCDate() - 1); while (t.getUTCDay() === 0 || t.getUTCDay() === 6); return t.toISOString().slice(0, 10); };
+async function importPrices(db, ctr, onlyOld) {
   const out = [], got = new Map(); // the index is the same for every stock: fetch it once
   const stocks = (await db.collection('stocks').get()).docs;
   for (const st of stocks) {
     const m = st.data() || {}, id = st.id;
     const have = Object.fromEntries((await db.collection('stocks/' + id + '/series').get()).docs.map(x => [x.id, x.data()]));
-    const fresh = k => have[k] && have[k].at === indiaDay() && have[k].closed === true && (have[k].rows || []).length > 200; // refreshed once each weekday after the close, for exact closes
+    const fresh = k => have[k] && have[k].at === indiaDay() && have[k].closed === true && (have[k].rows || []).length > 200 || (onlyOld && have[k] && have[k].to >= lastWorkday()); // refreshed once each weekday after the close, for exact closes
     const jobs = [['stock', String(m.symbol || m.ticker || '').toUpperCase() + '.NS'], ['index', INDEX_SYM[String(m.index || 'Nifty 50').toLowerCase()] || '^NSEI']];
     for (const [k, sym] of jobs) {
       if (fresh(k) || sym === '.NS') continue;
@@ -519,7 +521,7 @@ async function officialData(env, ctr) {
   await feedsJob(env, ctr);
   const from = new Date(Date.now() + 5.5 * 3600e3 - 5 * 864e5).toISOString().slice(0, 10), q = async (sql, ...a) => (await env.DB.prepare(sql).bind(...a).all()).results || [];
   const chains = (await q("SELECT day, spot, lot, iv, pcr, data FROM chain WHERE sym = 'BSE' ORDER BY day DESC LIMIT 45")).map(r => ({ day: r.day, spot: r.spot, lot: r.lot, iv: r.iv, pcr: r.pcr, rows: JSON.parse(r.data) })).reverse();
-  return { filings: await q('SELECT sym, at, title, link FROM filings WHERE at >= ? ORDER BY at DESC LIMIT 40', from), chains, ivHist: (await q("SELECT day, iv FROM chain WHERE sym = 'BSE' AND iv IS NOT NULL ORDER BY day DESC LIMIT 260")).map(r => [r.day, r.iv]).reverse(), feed: JSON.parse((await cfg(env, 'opt_feed')) || 'null') };
+  return { filings: await q('SELECT sym, at, title, link FROM filings WHERE at >= ? ORDER BY at DESC LIMIT 40', from), chains, ivHist: (await q("SELECT day, iv, spot FROM chain WHERE sym = 'BSE' AND iv IS NOT NULL ORDER BY day DESC LIMIT 260")).map(r => [r.day, r.iv, r.spot]).reverse(), feed: JSON.parse((await cfg(env, 'opt_feed')) || 'null') };
 }
 
 const sgn = v => (v == null || !isFinite(v) ? '?' : (v > 0 ? '+' : '') + (+v).toFixed(2) + '%');
@@ -529,7 +531,7 @@ const sitWord = s => (s === 'up' ? 'LONG (expects a rise)' : s === 'down' ? 'SHO
 // The daily email, in easy English, built only from numbers the app computed.
 const pctTxt = v => (v == null ? '-' : v + '%');
 const listNews = (L, arr) => arr.forEach(n => { const e = n.expected || {}; L.push(`- ${n.headline}\n  Market reacts on ${fmtDay(n.date)}. AI expects ${e.dir || '?'} ${e.low != null ? sgn(e.low) + ' to ' + sgn(e.high) : ''} over ${e.horizon || '1 week'} (${e.conf || '?'} confidence).${n.threat ? '\n  WARNING (your kill criteria): ' + n.threat : ''}${n.hs ? '\n  Found after the market could react: not used to judge the AI.' : ''}`); });
-const listTrades = (L, arr) => arr.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)}, expected ${sgn(t.v)}${t.strat ? ', option idea: ' + t.strat : ''}.${t.counted ? '' : ' (Not counted: made after the market could react, or a second trade for the same day.)'}`));
+const listTrades = (L, arr) => arr.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)}, expected ${sgn(t.v)}${t.strat ? ', option idea: ' + t.strat : t.noOpt ? ', no option trade (options cost too much for this move)' : ''}.${t.known ? ' Known before the news: ' + t.known + '.' : ''}${t.counted ? '' : ' (Not counted: made after the market could react, or a second trade for the same day.)'}`));
 const stepName = { prices: 'closing prices (AI search)', news: 'news search', outcome: 'price reaction looked up', 'what moved the price': 'cause of a big day looked up', lesson: 'mistake studied, lesson written', expectations: 'market expectations and option IV', calendar: 'events calendar', macro: 'macro map', backtest: 'walk-forward backtest' };
 
 // THE daily master email: everything the app did today and everything so far, in one place.
@@ -799,7 +801,7 @@ async function autoRun(env, mode, origin, job = {}) {
       return out;
     };
     let prices = [];
-    if (mode === 'close') { try { prices = await importPrices(db, ctr); } catch (e) { prices = ['price history import failed']; } }
+    { /* before the open only if yesterday's close is missing: the run-up before the news needs it */ try { prices = await importPrices(db, ctr, mode !== 'close'); } catch (e) { prices = ['price history import failed']; } }
     let official = null; try { official = await officialData(env, ctr); } catch (e) {}
     const callsLeft = () => plan.size + (billing || overLimit() ? 0 : Math.max(0, AI_FETCH_LIMIT - ctr.n));
     try { rep = await runApp({ db, sample, mode, flags: { lowBudget: used >= cap, callsLeft, official, minutes: job.minutes || 0 } }); }
