@@ -211,6 +211,9 @@ function rowsFor(s,k){const base=(s.series[k]&&Array.isArray(s.series[k].rows))?
   // a typed or AI-found close that jumps 25%+ away and back is a bad price, not a real move: leave it out
   rows=rows.filter((r,i)=>{if(!fromQ.has(r[0])||i===0)return true;const pv=rows[i-1][1],nx=rows[i+1]?rows[i+1][1]:null;const j=Math.abs(r[1]/pv-1);return !(j>0.25&&(nx==null||Math.abs(nx/pv-1)<0.1))});
   RCACHE[k]={key,rows};return rows}
+// opening prices, kept as the third number of a price row: [day, close, open]
+const OPC=new WeakMap();
+function opensOf(s,k){const r=s.series[k]&&s.series[k].rows;if(!Array.isArray(r))return new Map();let m=OPC.get(r);if(!m){m=new Map(r.filter(x=>num(x[2])>0&&Math.abs(x[2]/x[1]-1)<0.25).map(x=>[x[0],+x[2]]));OPC.set(r,m)}return m}
 /* ---------- what was known BEFORE the news: price run-up, size of the surprise, analyst numbers, option prices ---------- */
 // our own closes; NSE's closing price from the option file fills in while the long price history is short or missing
 function longRows(s,date){const r0=rowsFor(s,'stock');if(idxOn(r0,date)>=21)return r0;const x=((s.series.iv&&s.series.iv.rows)||[]).filter(r=>num(r[2])>0);if(!x.length)return r0;const mp=new Map(x.map(r=>[r[0],+r[2]]));r0.forEach(r=>mp.set(r[0],r[1]));return [...mp].sort((a,b)=>a[0]<b[0]?-1:1)}
@@ -236,8 +239,8 @@ function analystText(s){const a=[...s.snaps].sort((x,y)=>String(y.at||'').locale
 const optIv=s=>{const o=s.main.optMkt;return o&&num(o.iv)&&daysBetween(o.day,today())<=6?num(o.iv):null};
 const optMove=(iv,hz)=>iv*Math.sqrt((HZ[hz]||HZ['1w']).d/252);
 function priceText(s){const u=runUp(s,addDays(today(),1)),iv=optIv(s);return u?`${s.main.symbol||s.main.name}: up to its close on ${u.day} the share moved ${pct(u.r)} in 20 trading days${u.x!=null?` (${pct(u.x)} against ${s.main.index||'the index'})`:''}.${iv?` Option prices allow a move of about ±${optMove(iv,'1w').toFixed(1)}% in 1 week.`:''}`:''}
-const priceAsk=a=>{const l=a.map(priceText).filter(Boolean);return l.length?`Price before the news (use it ONLY for news the market can first react to after that date; good news after a big rise is often already in the price, and the same for bad news after a big fall):\n${l.map(x=>'- '+x).join('\n')}\n`:''};
-function beforeText(x,deal){const o=[],v=ahead(x),k=runKind(x);if(v!=null)o.push(`the stock had moved ${pct(x.pre20)} in 20 trading days${x.pre20x!=null?`, ${pct(x.pre20x)} against the index`:''} (${k==='hot'?'already ran up':k==='cold'?'already fell':'no big run'})`);
+const priceAsk=a=>{const l=a.map(priceText).filter(Boolean);return l.length?`Price before the news (background only; that move came from EARLIER news and normal trading, so do not mark every new item down or up for it. Treat an item as already in the price only when this same news was itself known or widely expected before it came out):\n${l.map(x=>'- '+x).join('\n')}\n`:''};
+function beforeText(x,deal){const o=[],v=ahead(x),k=runKind(x);if(v!=null)o.push(`${k==='flat'?'no big move before it':k==='hot'?'the stock had risen before it':'the stock had fallen before it'}: ${pct(x.pre20)} in 20 trading days${x.pre20x!=null?`, ${pct(x.pre20x)} against the index`:''} (that belongs to earlier news and is not counted here)`);
   if(x.sp)o.push(`${x.sp.what||'main number'} ${x.sp.act} against ${x.sp.exp} expected, a ${pct(x.sp.pct)} surprise`);else if(surpSize(x))o.push(`${surpSize(x)} surprise (AI's judgement, no analyst number)`);
   if(deal)o.push(`options priced in about ±${deal.imp}%, the app expected ${pct(deal.v)}`);return o.join('; ')}
 const lastQuote=s=>[...s.quotes].filter(q=>num(q.close)!=null).sort((a,b)=>String(b.id).localeCompare(String(a.id)))[0]||null;
@@ -259,10 +262,38 @@ function dayShares(s){const m=s.main,key=EVV+'|'+s.events.length+'|'+Object.keys
     if(cs){const T=keep.reduce((t,e)=>t+sh.get(e.id),0);if(T>1)keep.forEach(e=>sh.set(e.id,sh.get(e.id)/T))}});
   return SHC[m.id]={key,sh,top}}
 const shareOf=(s,e)=>{const v=dayShares(s).sh.get(e.id);return v==null?1:v};
-const mvS=(s,e,h)=>{const v=mv(e,h);return v==null?null:v*shareOf(s,e)};
+/* ---------- one price move is counted once ----------
+   News comes almost every day, so the 1-week windows of different items overlap: one jump used to be taught to every item around it.
+   Here each trading day's move is given out only once. First the stock's normal daily drift is taken off (prices also move without
+   news), then the rest of the day is split between the items that are still fresh: by how important each looked, and half as much for
+   every day of age. All the shares of a day add up to that day's move, never to more. Repeats of a story get nothing. */
+const FADE=0.5;let ONC={};
+function onceTable(s){const m=s.main,rs=rowsFor(s,'stock'),ri=rowsFor(s,'index'),pend=s.news.filter(n=>n.date&&!n.eventId&&n.status!=='dismissed'),z=rs[rs.length-1]||[];
+  const key=[EVV,s.events.length,pend.length,Object.keys(m.causes||{}).length,rs.length,ri.length,z[0],z[1]].join('|'),c=ONC[m.id];if(c&&c.key===key)return c;
+  const N=rs.length,mp=new Map(ri),x=new Array(N).fill(0),y=new Array(N).fill(0),sum=[0];
+  for(let i=1;i<N;i++){const a=(rs[i][1]/rs[i-1][1]-1)*100,p=mp.get(rs[i-1][0]),q=mp.get(rs[i][0]);x[i]=p&&q?a-(q/p-1)*100:a;sum[i]=sum[i-1]+x[i]}
+  // normal drift: the average daily move over up to 3 years BEFORE that day, pulled toward zero when the history is short
+  for(let i=1;i<N;i++){const from=Math.max(0,i-1-750),n=i-1-from;y[i]=x[i]-(n>=60?(sum[i-1]-sum[from])/(n+250):0)}
+  const by=new Map(),at=new Map(),twin=new Map();
+  [...s.events.filter(e=>e.date).map(e=>({id:e.id,d:e.date,t:e.title,x:e})),...pend.map(n=>({id:'n:'+n.id,d:n.date,t:n.headline,x:n}))].forEach(o=>{const i=idxOn(rs,o.d);if(i<1||i>=N||daysBetween(rs[i-1][0],o.d)>10||daysBetween(o.d,rs[i][0])>5)return;o.i=i;o.w=weightOf(o.x);if(!by.has(i))by.set(i,[]);by.get(i).push(o)});
+  by.forEach((a,i)=>{const keep=[];a.sort((p,q)=>q.w-p.w).forEach(o=>{const k=keep.find(k=>sameNews(k.t,o.t,k.x.category,o.x.category));if(k)twin.set(o.id,k.id);else{keep.push(o);at.set(o.id,o)}});by.set(i,keep)});
+  const tot={},cr={};
+  // share of day j's move that belongs to item o, for windows of h days
+  const cs=j=>(m.causes||{})[rs[j][0]],share=(o,j,h)=>{const age=j-o.i;if(age<0||age>=h)return 0;const c=cs(j);
+    if(c&&c.ids){if(age)return 0;const T=(by.get(j)||[]).reduce((t,k)=>t+clamp(num(c.ids[k.id])||0,0,1),0),q=clamp(num(c.ids[o.id])||0,0,1);return T>1?q/T:q}
+    return o.w*FADE**age/tot[h][j]};
+  [1,5,20].forEach(h=>{const T=tot[h]=new Array(N).fill(0);at.forEach(o=>{for(let j=o.i;j<Math.min(N,o.i+h);j++)T[j]+=o.w*FADE**(j-o.i)});const M=cr[h]=new Map();
+    at.forEach(o=>{const e=o.i+h-1;if(e>=N||daysBetween(rs[o.i-1][0],rs[e][0])>Math.ceil(h*1.4)+6)return;let v=0;for(let j=o.i;j<=e;j++)v+=y[j]*share(o,j,h);M.set(o.id,v)});
+    twin.forEach((k,id)=>{if(M.has(k))M.set(id,0)})});
+  // what an item has moved the price itself so far (a repeat of a story uses the first one)
+  const soFar=(id,h)=>{const o=at.get(twin.get(id)||id);if(!o)return 0;let v=0;for(let j=o.i;j<Math.min(N,o.i+h);j++)v+=y[j]*share(o,j,h);return v};
+  return ONC[m.id]={key,cr,soFar,items:at.size,repeats:twin.size}}
+const mvS=(s,e,h)=>{const v=mv(e,h);if(v==null)return null;if(!e.src||e.src==='csv'){const c=onceTable(s).cr[h].get(e.id);if(c!=null)return c}return v*shareOf(s,e)};
+// an item's own part of the move over the period its forecast was for
+const ownAct=(s,n)=>{const e=n.eventId&&s.events.find(x=>x.id===n.eventId),v=e?mvS(s,e,HZ[validHz(n.expected&&n.expected.horizon)].d):null;return v!=null?v:actFor(n,true)};
 const mainNews=(s,n)=>{if(!n.eventId)return true;const v=dayShares(s).sh.get(n.eventId);return v==null||v>=0.5};
 // a side item is not "wrong" because something else moved the price that day
-function clearSideMistakes(s){let k=0;s.news.forEach(n=>{if(n.mistake&&!len(n.lesson)&&!mainNews(s,n)){n.mistake=false;n.mistakeWhy='';n.side=true;const e=s.events.find(x=>x.id===n.eventId);if(e&&e.mistake){e.mistake=false;mark(pathItem(s.main.id,'events',e.id))}mark(pathItem(s.main.id,'news',n.id));k++}});return k}
+function clearSideMistakes(s){let k=0;s.news.forEach(n=>{if(n.mistake&&!len(n.lesson)&&(!mainNews(s,n)||(n.eventId&&n.actual&&n.actual.src==='csv'&&!judge(n,s,true)))){n.mistake=false;n.mistakeWhy='';n.side=true;const e=s.events.find(x=>x.id===n.eventId);if(e&&e.mistake){e.mistake=false;mark(pathItem(s.main.id,'events',e.id))}mark(pathItem(s.main.id,'news',n.id));k++}});return k}
 function causeDays(s){const by={},m=s.main;s.events.forEach(e=>{if(e.date&&shareOf(s,e)>0&&mv(e,1)!=null&&!(m.causes||{})[e.date])(by[e.date]=by[e.date]||[]).push(e)});return Object.entries(by).filter(([d,a])=>Math.abs(mv(a[0],1))>=3&&(a.length>1||weightOf(a[0])<1)).map(([d,a])=>({d,a:[...a].sort((x,y)=>weightOf(y)-weightOf(x))})).sort((x,y)=>x.d<y.d?1:-1)}
 async function causesJob(s,j){const m=s.main,v=mv(j.a[0],1);const r=await ai(`${who(m)} moved ${pct(v)} on ${j.d} (against its index where known). Search the web for what the press and analysts said caused that day's move. Split the move among these items, and give the rest to "other" if something else caused it or nobody knows. Routine items usually get 0.
 ${j.a.map((e,i)=>`${i+1}. ${e.title}`).join('\n')}
@@ -277,7 +308,7 @@ function pattern(s,cat,surp,excl,cutoff){const ev=s.events.filter(e=>e.category=
 function allPatterns(s){const map={};s.events.filter(e=>shareOf(s,e)>0).forEach(e=>{const k=(e.category||'other')+'|'+(e.surprise||'neutral');(map[k]=map[k]||0,map[k]++)});return Object.keys(map).map(k=>{const [c,su]=k.split('|');return{cat:c,surp:su,...pattern(s,c,su)}}).sort((a,b)=>b.n-a.n)}
 function cuesOf(x,noAI){const su=x.surprise||'neutral',c=['bias','cat:'+(x.category||'other'),'surp:'+su,'cs:'+(x.category||'other')+'|'+su,'grp:'+catGroup(x.category)];
   const cx=x.ctx||{};if(cx.mood)c.push('mood:'+cx.mood);if(cx.macro)c.push('macro:'+cx.macro);
-  const rk=runKind(x);if(rk)c.push('run:'+rk);if((rk==='hot'||rk==='cold')&&su!=='neutral')c.push('rs:'+rk+'|'+su); // good news after a rise is its own case
+  const rk=runKind(x);if((rk==='hot'||rk==='cold')&&su!=='neutral')c.push('rs:'+rk+'|'+su); // good news after a rise is its own case; the rise alone is no cue, or every item in a rally would learn the rally
   const sz=surpSize(x);if(sz)c.push('size:'+sz+'|'+su);
   const d=x.expDir||(x.expected&&x.expected.dir);if(d&&!noAI&&!x.hs)c.push('ai:'+d);return c}
 function cueName(k){const i=k.indexOf(':'),t=i<0?k:k.slice(0,i),v=i<0?'':k.slice(i+1);
@@ -296,23 +327,24 @@ function brain(s,cutoff){const ver=s.main.id+':'+EVV+':'+s.events.length;if(BCV!
   const EP=ev.length<30?1:2; // a single pass is the true Rescorla-Wagner model; extra passes over a small sample only learn noise
   for(let ep=0;ep<EP;ep++){const a=0.35/(1+ep*0.7);for(const e of ev){const c=cuesOf(e);for(const h of [1,5,20]){const y=mvS(s,e,h);if(y==null||!known(e,h))continue;const p=rwStep(W[h],c,y,a);if(ep===0){eh[h].push(y-p);if(h===1)log.push({id:e.id,date:e.date,title:e.title,pred:p,actual:y,err:y-p})}}if(ep===0)c.forEach(k=>N[k]=(N[k]||0)+1)}}
   const half=log.slice(Math.floor(log.length/2));const maeH={},zeroH={},nH={};[1,5,20].forEach(h=>{const x=eh[h].slice(Math.floor(eh[h].length/2));maeH[h]=x.length?mean(x.map(Math.abs)):null;nH[h]=eh[h].length;const ys=ev.filter(e=>mv(e,h)!=null&&known(e,h)).map(e=>Math.abs(mvS(s,e,h)));const yh=ys.slice(Math.floor(ys.length/2));zeroH[h]=yh.length?mean(yh):null});
-  const b={W,N,log,n:ev.length,mae:half.length?mean(half.map(x=>Math.abs(x.err))):null,maeH,zeroH,nH,zero:half.length?mean(half.map(x=>Math.abs(x.actual))):null};BCM.set(ck,b);return b}
+  const b={W,N,log,n:ev.length,days:new Set(ev.map(e=>e.date)).size,days5:new Set(ev.filter(e=>mvS(s,e,5)!=null&&known(e,5)).map(e=>e.date)).size,mae:half.length?mean(half.map(x=>Math.abs(x.err))):null,maeH,zeroH,nH,zero:half.length?mean(half.map(x=>Math.abs(x.actual))):null};BCM.set(ck,b);return b}
 function predict(s,x,cutoff){const b=brain(s,cutoff);const c=cuesOf(x);const sum=h=>c.reduce((t,k)=>t+(b.W[h][k]||0),0);const known=c.filter(k=>k!=='bias'&&(b.N[k]||0)>=2).length;
   const contrib=c.map(k=>[k,b.W[1][k]||0]).filter(z=>Math.abs(z[1])>0.05).sort((p,q)=>Math.abs(q[1])-Math.abs(p[1]));
   return{p1:sum(1),p5:sum(5),p20:sum(20),known,conf:b.n<5?'still learning':known>=3&&b.n>=15?'high':known>=2?'medium':'low',contrib,n:b.n}}
 const dirOf=v=>v>1?'up':v<-1?'down':'flat';
 function actFor(n,rel){const a=n.actual;if(!a)return null;const d=HZ[validHz(n.expected&&n.expected.horizon)].d;const v=rel?mvA(a,d):a['m'+d];return v!=null&&isFinite(v)?v:null}
-function aiCal(s,cutoff){const d=s.news.filter(n=>!n.hs&&mainNews(s,n)&&usable(n.actual)&&(!cutoff||addDays(n.date,HZ[validHz(n.expected&&n.expected.horizon)].cal)<cutoff)&&actFor(n,true)!=null&&n.expected&&n.expected.low!=null&&n.expected.high!=null);let sap=0,spp=0;
-  d.forEach(n=>{const p=(n.expected.low+n.expected.high)/2;sap+=actFor(n,true)*p;spp+=p*p});
-  const hits=d.filter(n=>dirOf(actFor(n,true))===n.expected.dir).length;let k=spp>0&&d.length>=3?clamp(sap/spp,0.2,2):1;
+function aiCal(s,cutoff){const d=s.news.filter(n=>!n.hs&&mainNews(s,n)&&usable(n.actual)&&(!cutoff||addDays(n.date,HZ[validHz(n.expected&&n.expected.horizon)].cal)<cutoff)&&ownAct(s,n)!=null&&n.expected&&n.expected.low!=null&&n.expected.high!=null);let sap=0,spp=0;
+  d.forEach(n=>{const p=(n.expected.low+n.expected.high)/2;sap+=ownAct(s,n)*p;spp+=p*p});
+  const hits=d.filter(n=>dirOf(ownAct(s,n))===n.expected.dir).length;let k=spp>0&&d.length>=3?clamp(sap/spp,0.2,2):1;
   // the same AI makes the forecasts on the practice stocks: with 10+ of those, a short own record leans on them
   if(!s.main.peer&&d.length<20){const o=Object.values(ST.stocks).filter(x=>x.main.peer).map(x=>aiCal(x,cutoff)),on=o.reduce((t,x)=>t+x.n,0);if(on>=10){const ok=o.reduce((t,x)=>t+x.k*x.n,0)/on,w=d.length>=3?d.length:0;k=(k*w+ok*10)/(w+10)}}
-  return{n:d.length,k,hits,rate:d.length?Math.round(hits/d.length*100):null,mae:d.length?mean(d.map(n=>Math.abs(actFor(n,true)-(n.expected.low+n.expected.high)/2))):null}}
+  return{n:d.length,k,hits,rate:d.length?Math.round(hits/d.length*100):null,mae:d.length?mean(d.map(n=>Math.abs(ownAct(s,n)-(n.expected.low+n.expected.high)/2))):null}}
 function blended(s,x,excl,cutoff,hz){const parts=[];const H=HZ[hz]?hz:'1d',hd=HZ[H].d;const cal=aiCal(s,cutoff);const e=x.expected||(x.expLow!=null&&x.expHigh!=null?{low:x.expLow,high:x.expHigh,dir:x.expDir,horizon:x.expHz}:null);
   if(e&&e.low!=null&&e.high!=null){const ah=validHz(e.horizon),sc=ah===H?1:clamp(Math.sqrt(hd/HZ[ah].d),0.4,2.2);parts.push({name:'AI estimate'+(cal.n>=3?' (calibrated)':'')+(ah!==H?' (rescaled to '+HZ[H].label+')':''),v:(e.low+e.high)/2*cal.k*sc,err:(cal.mae??3)+(ah!==H?2:0)+(x.hs?2:0)})}
-  const b=brain(s,cutoff);if(b.n>=3){const p=predict(s,x,cutoff);const pv=hd===1?p.p1:hd===5?p.p5:p.p20;parts.push({name:'Brain (learned)',v:pv,err:b.maeH&&b.maeH[hd]!=null?b.maeH[hd]:b.mae})}
-  const pt=pattern(s,x.category,x.surprise||'neutral',excl,cutoff);const ph=hd===1?pt.a1:hd===5?pt.a5:pt.a20;if(pt.n1>=2&&ph!=null)parts.push({name:'History average',v:ph,err:null});
-  if(!parts.length)return{v:null,parts};let sw=0,sv=0;parts.forEach(p=>{p.w=1/((p.err!=null?p.err:3)+1);sw+=p.w;sv+=p.w*p.v});parts.forEach(p=>p.w=p.w/sw);return{v:sv/sw,parts}}
+  const b=brain(s,cutoff);if(b.n>=3){const p=predict(s,x,cutoff);const pv=hd===1?p.p1:hd===5?p.p5:p.p20;// its say grows with how often it has seen this very kind of news: 1 in 6 for something new, half after 4 times, most after 15
+    const seen=b.N['cs:'+(x.category||'other')+'|'+(x.surprise||'neutral')]||0;parts.push({name:'Brain (learned)',v:pv,err:b.maeH&&b.maeH[hd]!=null?b.maeH[hd]:b.mae,say:(seen+1)/(seen+6)})}
+  const pt=pattern(s,x.category,x.surprise||'neutral',excl,cutoff);const ph=hd===1?pt.a1:hd===5?pt.a5:pt.a20;if(pt.n1>=2&&ph!=null)parts.push({name:'History average',v:ph,err:null,say:pt.n1/(pt.n1+3)});
+  if(!parts.length)return{v:null,parts};let sw=0,sv=0;parts.forEach(p=>{p.w=(p.say??1)/((p.err!=null?p.err:3)+1);sw+=p.w;sv+=p.w*p.v});parts.forEach(p=>p.w=p.w/sw);return{v:sv/sw,parts}}
 function recall(s,x,exclIds){const c=new Set(cuesOf(x).filter(k=>k!=='bias'));const ex=new Set(exclIds||[]);
   const pool=[...s.events.filter(e=>e.lesson&&!ex.has(e.id)).map(e=>({t:e.title,date:e.date,lesson:e.lesson,cues:cuesOf(e),mistake:!!e.mistake})),...s.news.filter(n=>n.lesson&&!n.eventId&&!ex.has(n.id)).map(n=>({t:n.headline,date:n.date,lesson:n.lesson,cues:cuesOf(n),mistake:!!n.mistake}))];
   return pool.map(p=>{const pc=p.cues.filter(k=>k!=='bias');const inter=pc.filter(k=>c.has(k)).length;const uni=new Set([...pc,...c]).size;return{...p,sim:uni?inter/uni:0}}).filter(p=>p.sim>=0.34).sort((a,b)=>(b.sim-a.sim)||((b.mistake?1:0)-(a.mistake?1:0))).slice(0,2)}
@@ -395,7 +427,7 @@ function chooseStrat(s,view){const cands=SIM_KEYS.filter(k=>STRATS[k].dir===view
   if(under.length===tried.length)return{k:view==='up'?'bcs':'bps',src:'rules',why:'Not enough results yet, so it uses the textbook choice for an event: a spread, which limits IV-crush damage.'};
   const best=tried.filter(t=>t.r&&t.r.n>=3).sort((a,b)=>(b.r.rate-a.r.rate)||(b.r.avg-a.r.avg))[0];
   return{k:best.k,src:'learned',why:`Learned from ${best.r.n.toFixed(0)} past results: wins about ${best.r.rate}% of the time here with an average return on risk of ${pct(best.r.avg,0)}.`}}
-function decide(s,x){const m=s.main,thr=num(m.auto.thr)??1.5;const hz=HZ[m.auto.hz]?m.auto.hz:'1w';const bl=blended(s,x,x.eventId,x.date,hz);const pr=predict(s,x,x.date);const v=bl.v;const sit=v==null?'skip':situation(v,Math.abs(v),thr);
+function decide(s,x,o={}){const m=s.main,thr=o.thr??num(m.auto.thr)??1.5;const hz=o.hz||(HZ[m.auto.hz]?m.auto.hz:'1w');const bl=blended(s,x,x.eventId,x.date,hz);const pr=predict(s,x,x.date);const v=bl.v;const sit=v==null?'skip':situation(v,Math.abs(v),thr);
   const choice=sit==='skip'?null:chooseStrat(s,sit);
   return{v,parts:bl.parts.map(p=>({name:p.name,v:+p.v.toFixed(2),w:+p.w.toFixed(2)})),contrib:pr.contrib.slice(0,6).map(c=>[c[0],+c[1].toFixed(2)]),thr,hz,sit,strat:choice,conf:pr.conf}}
 // Are the options worth their price? Average result over many possible moves around the app's forecast, as wide as option prices say, after costs.
@@ -404,16 +436,51 @@ function checkDeal(t){if(t.sit==='skip'||t.v==null||t.ivSrc==='setting')return;c
   const best=Object.keys(ev).sort((a,b)=>ev[b]-ev[a])[0];if(!best)return;t.deal={v:+t.v.toFixed(2),imp:+sg.toFixed(1),ev};const c=t.strat&&t.strat.k;if(!c||ev[c]==null||ev[c]>0)return;
   if(ev[best]>0)t.strat={k:best,src:'price',why:`${STRATS[c].name} costs too much for the expected move, so it takes the best-priced choice (about ${pct(ev[best],0)} on risk on average).`};
   else{t.strat=null;t.deal.none=true}}
-function openDecision(s,n){if(s.trades.some(t=>t.auto&&t.newsId===n.id))return null;fillBefore(s,n);const d=decide(s,n);
-  const late=nowMs()>=reactStart(n.date);const same=!late&&d.sit!=='skip'&&s.trades.some(t=>t.auto&&t.date===n.date&&t.sit!=='skip'&&counted(t));
+/* ---------- every trade starts fresh, at a price the app could really get ----------
+   Entry is the first market open after the decision and the result is measured only from there. What the price did before that,
+   with or without news, is never counted for or against a trade. News found late can still be traded: the app looks at how much of
+   the expected move this item itself has already made, and enters only if enough is left. */
+const LATE_MAX=3; // trading days the market may already have had; older news is only used for learning
+function nextOpen(){let d=today();if(nowMs()>=reactStart(d))d=addDays(d,1);while(!weekday(d))d=addDays(d,1);return d}
+const entOf=t=>t.ent||t.date;
+// Learning trades: when no signal of a day reaches the trade bar, the app still takes ONE small trade on the most important weaker signal, for one
+// week. They teach it which signals, options and exits work, but they have their own win rate and never count for readiness or the paper book.
+const LEARN_BAR=0.5;
+const strict=t=>counted(t)&&!t.learn;
+// trading days between the reaction day and the entry (a day after the last price that the feed says had no trading is not counted)
+function daysLate(s,d,ent){const rs=rowsFor(s,'stock'),z=rs.length?rs[rs.length-1][0]:'',f=s.series.stock||{};let k=rs.filter(r=>r[0]>=d&&r[0]<ent).length,c=z>=d?z:addDays(d,-1);if(f.closed&&f.at>c)c=f.at;for(let y=addDays(c,1);y<ent;y=addDays(y,1))if(weekday(y))k++;return k}
+// move from the entry on: 'wait' = not enough days yet, null = no fair price known
+function freshMove(s,ent,hd,le){const rs=rowsFor(s,'stock'),i=idxOn(rs,ent);if(i>=rs.length||(i<1&&!le))return le?'wait':null;if(daysBetween(ent,rs[i][0])>10)return le?'wait':null;
+  const ri=rowsFor(s,'index'),ic=new Map(ri),d0=rs[i][0];let st=i,b=opensOf(s,'stock').get(d0),ib=opensOf(s,'index').get(d0),how='open';
+  if(!(b>0)||(ri.length&&!(ib>0))){if(!le)return null;how='close';b=rs[i][1];ib=ic.get(d0);st=i+1} // no opening price for that day: a late entry waits for the close, never an earlier price
+  const j=st+hd-1;if(j>=rs.length)return'wait';const z=rs[j],iz=ic.get(z[0]),raw=(z[1]/b-1)*100,m1=(rs[st][1]/b-1)*100;
+  return{raw,rel:ib&&iz?raw-(iz/ib-1)*100:null,m1,from:d0,to:z[0],how}}
+function lateText(t){if(!t.le)return'';const w=`The market had ${t.lateN} trading day${t.lateN>1?'s':''} for this news before the app could enter.`;return`${w} Expected in all: ${pct(t.full)}. Its own part of the price move so far: ${pct(t.own)}. Left for a new trade: ${pct(t.v)}.`}
+// overlapping trades live on the same price days, and one price day may count only once: this is how many separate trades they are worth
+const bday=d=>{const n=Math.floor(Date.parse(d+'T00:00:00Z')/864e5)+3;return Math.floor(n/7)*5+Math.min(n%7,5)};
+function sepCount(s,a){const c=new Map(),sp=a.map(t=>{const b=bday(entOf(t)),h=(HZ[t.hz]||HZ['1w']).d,r=[];for(let j=0;j<h;j++){r.push(b+j);c.set(b+j,(c.get(b+j)||0)+1)}return r});return+sp.reduce((n,r)=>n+mean(r.map(d=>1/c.get(d))),0).toFixed(1)}
+function openDecision(s,n){if(s.trades.some(t=>t.auto&&t.newsId===n.id))return null;fillBefore(s,n);
+  const seen=nowMs()>=reactStart(n.date),ent=seen?nextOpen():n.date,k=seen?daysLate(s,n.date,ent):0,late=k>LATE_MAX,le=k>0&&!late;
+  const plan=o=>{const d=decide(s,n,o);if(!le)return d;const hd=HZ[d.hz].d,own=onceTable(s).soFar(n.eventId||'n:'+n.id,hd),full=d.v,sg=Math.sign(full||0);
+    // left = expected move, less what this item has already moved the price in that direction, less the part of the time that has passed
+    const v=full==null?null:sg*Math.max(0,Math.abs(full)-Math.max(0,sg*own))*Math.max(0,1-k/hd);d.x={le:true,lateN:k,full:full==null?null:+full.toFixed(2),own:+own.toFixed(2)};
+    d.v=v;d.sit=v==null?'skip':situation(v,Math.abs(v),d.thr);d.strat=d.sit==='skip'?null:chooseStrat(s,d.sit);return d};
+  let d=plan(),learn=false;const taken=f=>s.trades.some(t=>t.auto&&entOf(t)===ent&&t.sit!=='skip'&&f(t));
+  if(late){d.sit='skip';d.strat=null;d.x={old:true,lateN:k}}
+  else if(d.sit==='skip'&&!taken(counted)){const q=plan({hz:'1w',thr:LEARN_BAR});if(q.sit!=='skip'){d=q;learn=true}}
+  const same=!late&&!learn&&d.sit!=='skip'&&taken(strict),x={...(d.x||{}),...(learn?{learn:true}:{})};
   const ls=latestSnap(s),siv=ls&&num(ls.atmIv)&&daysBetween(String(ls.asOf||ls.at||'').slice(0,10),today())<=30&&num(ls.atmIv)>=8&&num(ls.atmIv)<=150?num(ls.atmIv):null;
   const om=s.main.optMkt,riv=om&&num(om.iv)&&daysBetween(om.day,today())<=6?num(om.iv):null;
-  const t={id:uid(),auto:true,at:today(),mkt:moodAt(s,n.date),made:new Date().toISOString(),same,date:n.date,newsId:n.id,headline:n.headline,category:n.category,surprise:n.surprise,v:d.v,parts:d.parts,contrib:d.contrib,thr:d.thr,hz:d.hz,sit:d.sit,strat:d.strat,conf:d.conf,status:'open',late,iv:riv||siv||num(s.main.auto.iv)||35,ivSrc:riv?'nse':siv?'market':'setting',crush:num(s.main.auto.crush)??30,cost:num(s.main.auto.cost)??0.1};
+  const t={id:uid(),auto:true,at:today(),mkt:moodAt(s,ent),made:new Date().toISOString(),same,date:n.date,ent,newsId:n.id,headline:n.headline,category:n.category,surprise:n.surprise,v:d.v,parts:d.parts,contrib:d.contrib,thr:d.thr,hz:d.hz,sit:d.sit,strat:d.strat,conf:d.conf,status:'open',late,iv:riv||siv||num(s.main.auto.iv)||35,ivSrc:riv?'nse':siv?'market':'setting',crush:num(s.main.auto.crush)??30,cost:num(s.main.auto.cost)??0.1,...x};
   t.pre20=n.pre20??null;t.pre20x=n.pre20x??null;t.sp=n.sp||null;t.sz=n.sz??null;checkDeal(t);
-  if(counted(t)){const z=fundSize(s,d,d.hz);if(z)Object.assign(t,z)}
+  if(counted(t)){const z=fundSize(s,d,d.hz);if(z)Object.assign(t,z);if(learn&&z){t.size=0;t.risk=0;t.sizeWhy='learning trade: no money from the paper book'}}
   s.trades.unshift(t);mark(pathItem(s.main.id,'trades',t.id));return t}
-function resolveDecisions(s){let k=0;s.trades.filter(t=>t.auto&&t.status==='open').forEach(t=>{const n=s.news.find(x=>x.id===t.newsId);if(!n||!usable(n.actual))return;if(n.actual.src==='ai'&&daysBetween(n.date||today(),today())<14)return;const h=HZ[t.hz]||HZ['1w'];const mH=mvA(n.actual,h.d),raw=n.actual['m'+h.d]??null,m1=n.actual.m1??null;if(mH==null)return;
-  const dir=t.sit==='up'?1:t.sit==='down'?-1:0,cost=dir?(num(t.cost)??0.1):0;t.move=mH;t.raw=raw;t.vsIndex=n.actual['a'+h.d]!=null;t.pnl=+(dir*mH-cost).toFixed(3);t.win=t.sit==='skip'?Math.abs(mH)<t.thr:t.pnl>0;
+function resolveDecisions(s){let k=0;s.trades.filter(t=>t.auto&&t.status==='open').forEach(t=>{const n=s.news.find(x=>x.id===t.newsId);if(!n)return;const h=HZ[t.hz]||HZ['1w'];let mH,raw,m1,rel;
+  const f=t.late?null:freshMove(s,entOf(t),h.d,!!t.le);if(f==='wait')return;
+  if(f){rel=f.rel!=null;mH=rel?f.rel:f.raw;raw=f.raw;m1=f.m1;t.from=f.from;t.to=f.to;t.how=f.how}
+  else{if(t.le||!usable(n.actual))return;if(n.actual.src==='ai'&&daysBetween(n.date||today(),today())<14)return;mH=mvA(n.actual,h.d);raw=n.actual['m'+h.d]??null;m1=n.actual.m1??null;rel=n.actual['a'+h.d]!=null}
+  if(mH==null)return;
+  const dir=t.sit==='up'?1:t.sit==='down'?-1:0,cost=dir?(num(t.cost)??0.1):0;t.move=mH;t.raw=raw;t.vsIndex=rel;t.pnl=+(dir*mH-cost).toFixed(3);t.win=t.sit==='skip'?Math.abs(mH)<t.thr:t.pnl>0;
   const cf={};SIM_KEYS.forEach(kk=>{const r=simStrat(kk,m1,mH,h.d,{iv:t.iv,crush:t.crush});if(r!=null)cf[kk]=+r.toFixed(1)});t.cf=cf;t.optRet=t.strat&&cf[t.strat.k]!=null?cf[t.strat.k]:null;
   t.status='closed';t.closed=today();mark(pathItem(s.main.id,'trades',t.id));k++});if(k)toast(k+' paper decision'+(k>1?'s':'')+' scored');return k}
 /* Walk-forward backtest. It forecasts the SAME holding period it trades (like the live decisions), and it learns from an
@@ -425,25 +492,25 @@ function backtest(s){const m=s.main,thr=num(m.auto.thr)??1.5,h=HZ[m.auto.hz]||HZ
     const c=cuesOf(e,true);const pB=c.reduce((t,k)=>t+(W[k]||0),0);const prior=known.filter(x=>x.category===e.category&&(x.surprise||'neutral')===(e.surprise||'neutral'));const pv=prior.map(x=>mvS(s,x,h.d)).filter(z=>z!=null);
     const parts=[];if(known.length>=3)parts.push({name:'Brain',v:pB,w:1/((mean(errA.slice(-10))??3)+1)});if(pv.length>=2)parts.push({name:'History',v:mean(pv),w:1/4});
     let v=null;if(parts.length){const sw=parts.reduce((t,p)=>t+p.w,0);v=parts.reduce((t,p)=>t+p.w*p.v,0)/sw}
-    const mH=mv(e,h.d)??null,m1=mv(e,1);
+    const fm=freshMove(s,e.date,h.d),fr=fm&&fm!=='wait'?fm:null,mH=fr?(fr.rel??fr.raw):mv(e,h.d)??null,m1=fr?fr.m1:mv(e,1);
     if(v!=null&&mH!=null&&top.get(e.date)===e.id){ /* one trade per day, on the item that looked most important beforehand */ const sit=situation(v,Math.abs(v),thr);const dir=sit==='up'?1:sit==='down'?-1:0;const cf={};SIM_KEYS.forEach(k=>{const r=simStrat(k,m1,mH,h.d,{iv:num(m.auto.iv)||35,crush:num(m.auto.crush)??30});if(r!=null)cf[k]=+r.toFixed(1)});
       if(sit!=='skip')cfs[sit].push(cf);const cst=dir?(num(m.auto.cost)??0.1):0;rows.push({date:e.date,title:String(e.title||'').slice(0,80),category:e.category,v:+v.toFixed(2),sit,move:+mH.toFixed(2),pnl:+(dir*mH-cst).toFixed(2),win:sit==='skip'?Math.abs(mH)<thr:dir*mH-cst>0,bestK:Object.entries(cf).filter(z=>STRATS[z[0]].dir===sit).sort((a,b)=>b[1]-a[1])[0]?.[0]||null})}
     seen.push(e)}
   const traded=rows.filter(r=>r.sit!=='skip');return{at:today(),n:ev.length,rows:rows.slice(-200),traded:traded.length,wins:traded.filter(r=>r.win).length,pnl:traded.reduce((t,r)=>t+r.pnl,0),cf:{up:cfs.up.slice(-120),down:cfs.down.slice(-120)},thr,hz:m.auto.hz}}
-function liveStats(s){const c=s.trades.filter(t=>counted(t)&&t.status==='closed'&&t.sit!=='skip');const w=c.filter(t=>t.win).length;return{closed:c.length,wins:w,rate:c.length?Math.round(w/c.length*100):null,pnl:c.reduce((a,t)=>a+(t.pnl||0),0),open:s.trades.filter(t=>t.auto&&t.status==='open').length}}
+function liveStats(s){const c=s.trades.filter(t=>strict(t)&&t.status==='closed'&&t.sit!=='skip');const w=c.filter(t=>t.win).length;return{closed:c.length,wins:w,rate:c.length?Math.round(w/c.length*100):null,pnl:c.reduce((a,t)=>a+(t.pnl||0),0),open:s.trades.filter(t=>t.auto&&t.status==='open').length}}
 
 /* ---------- fair comparison with simple rules ---------- */
 function baselines(s){
   const all=s.trades.filter(t=>counted(t)&&t.status==='closed'&&num(t.move)!=null).sort((a,c)=>String(a.date||'').localeCompare(String(c.date||'')));
-  const tr=all.filter(t=>t.sit!=='skip');
+  const tr=all.filter(t=>t.sit!=='skip'&&!t.learn);
   const st=(arr,f)=>{if(!arr.length)return{n:0,rate:null,avg:null,sum:0};const p=arr.map(f);const w=p.filter(x=>x>0).length;const sum=p.reduce((a,b)=>a+b,0);return{n:arr.length,rate:Math.round(w/arr.length*100),avg:sum/arr.length,sum}};
   const C=t=>num(t.cost)??0.1;const app=st(tr,t=>num(t.pnl)||0),longSame=st(tr,t=>num(t.move)-C(t)),long=st(all,t=>num(t.move)-C(t)),short=st(all,t=>-num(t.move)-C(t));
   const coin={n:all.length,rate:all.length?50:null,avg:all.length?-0.1:null,sum:all.length?-0.1*all.length:0};
   const sk=all.filter(t=>t.sit==='skip'),skw=sk.filter(t=>t.win).length;
   let bh=null;const rs=rowsFor(s,'stock');if(all.length&&rs.length){const d0=all[0].date;let a=null;for(const r of rs){if(r[0]<=d0)a=r;else break}if(!a)a=rs[0];const z=rs[rs.length-1];if(a&&z&&a[1]>0&&z[0]>a[0])bh={from:a[0],to:z[0],pct:(z[1]/a[1]-1)*100}}
   const h=Math.floor(tr.length/2),r1=h?st(tr.slice(0,h),t=>num(t.pnl)||0):null,r2=h?st(tr.slice(h),t=>num(t.pnl)||0):null,last10=st(tr.slice(-10),t=>num(t.pnl)||0);
-  const NEED=20;let verdict;
-  if(app.n<NEED)verdict={code:'early',text:`Only ${app.n} scored trade${app.n===1?'':'s'} so far. It needs at least ${NEED} before anyone can say if it beats simple rules.`};
+  const NEED=20,ne=sepCount(s,tr);let verdict;
+  if(ne<NEED)verdict={code:'early',text:`Only ${app.n} scored trade${app.n===1?'':'s'} so far${ne<app.n?` (worth ${ne} separate ones, because overlapping trades share one price move)`:''}. It needs at least ${NEED} before anyone can say if it beats simple rules.`};
   else{const bestAvg=Math.max(long.avg??0,short.avg??0,0),bestRate=Math.max(long.rate??0,short.rate??0,50);
     verdict=app.avg>bestAvg&&app.rate>bestRate?{code:'beating',text:`Beating simple rules: ${app.rate}% wins and ${pct(app.avg)} per trade, against the best simple rule at ${bestRate}% and ${pct(bestAvg)}.`}:{code:'behind',text:`Not beating simple rules yet: ${app.rate}% wins and ${pct(app.avg)} per trade, against the best simple rule at ${bestRate}% and ${pct(bestAvg)}.`}}
   const trend=r1&&r2&&h>=5?(r2.rate>r1.rate?'improving':r2.rate<r1.rate?'getting worse':'flat'):null;
@@ -568,7 +635,7 @@ function renderBrain(){const v=$('#v-brain'),s=cur();if(!s){v.innerHTML='';retur
   const decs=s.trades.filter(t=>t.auto).sort((a,c)=>String(c.date||c.at).localeCompare(String(a.date||a.at)));
   const sb=stratBoard(s);
   v.innerHTML=`${readyHTML(s)}${winHTML(s)}<h2>How the app learns</h2>
-  <div class="steps"><div><b>1. Cues</b>Each event is broken into cues: type, surprise, crowd mood, macro regime, how much the price ran before it (against the index), the size of the surprise, and what the AI said.</div><div><b>2. Predict</b>Three voices predict the move: the AI (calibrated), the brain (learned cue weights) and plain history. Better track record = bigger say.</div><div><b>3. Decide</b>If the blended move beats your conviction bar it takes a paper trade and picks an option strategy that is worth its price; if not, it stands aside.</div><div><b>4. Score</b>When the real move is known, every decision and every strategy is scored, wins and mistakes alike.</div><div><b>5. Learn</b>Prediction error updates each cue (Rescorla–Wagner rule), AI calibration and strategy win rates. Big misses ask you for a lesson.</div></div>
+  <div class="steps"><div><b>1. Cues</b>Each event is broken into cues: type, surprise, crowd mood, macro regime, good or bad news after a big run, the size of the surprise, and what the AI said.</div><div><b>2. Predict</b>Three voices predict the move: the AI (calibrated), the brain (learned cue weights) and plain history. Better track record = bigger say.</div><div><b>3. Decide</b>If the blended move beats your conviction bar it takes a paper trade and picks an option strategy that is worth its price; if no signal of the day is that strong, it takes one small learning trade. Every trade starts at the next market open.</div><div><b>4. Score</b>When the real move is known, every decision and every strategy is scored, wins and mistakes alike. One price move is counted only once, not with every news item around it.</div><div><b>5. Learn</b>Prediction error updates each cue (Rescorla–Wagner rule), AI calibration and strategy win rates. Big misses ask you for a lesson.</div></div>
   <div class="kv"><div><span>Events learned from</span><b>${b.n}</b></div><div><span>Brain error (recent half)</span><b>${b.mae!=null?'±'+b.mae.toFixed(1)+'%':'—'}</b></div><div><span>Better than guessing “no move”</span><b class="${cls(beat)}">${beat!=null?beat+'%':'—'}</b></div><div><span>AI direction hit rate</span><b>${cal.rate!=null?cal.rate+'%':'—'}</b></div><div><span>AI size calibration</span><b>${cal.n>=3?'×'+cal.k.toFixed(2):'—'}</b></div><div><span>Live paper win rate</span><b>${ls.rate!=null?ls.rate+'%':'—'}</b></div><div><span>Live paper P&L (sum of % moves)</span><b class="${cls(ls.pnl)}">${ls.closed?pct(ls.pnl):'—'}</b></div></div>
   ${fundHTML(s)}${labHTML(s)}${linksHTML(s)}${baselineHTML(s)}${learnHTML(s)}
   <h2>Win rate over time</h2><p class="mute sm">Each point is a scored paper decision, in date order. A rising line means the app is getting better.</p>
@@ -588,13 +655,14 @@ function renderBrain(){const v=$('#v-brain'),s=cur();if(!s){v.innerHTML='';retur
   <h2>Mistakes to learn from</h2>${mistakes.length?mistakes.map(n=>`<div class="rule"><div class="nmeta"><span>${fmtD(n.date)}</span>${chip(n.category)}</div><b>${esc(n.headline)}</b><p class="sm dn">${esc(n.mistakeWhy||'')}</p>${n.postmortem?`<p class="sm"><b>Why:</b> ${esc(n.postmortem)}</p>`:''}<div class="field"><label for="ls-${esc(n.id)}">Lesson (the app recalls this when similar news comes)</label><textarea id="ls-${esc(n.id)}" data-nlesson="${esc(n.id)}" style="min-height:70px">${esc(n.lesson||'')}</textarea></div><div class="btns"><button class="btn s red" data-act="pm" data-id="${esc(n.id)}">Ask AI why it was wrong</button></div></div>`).join(''):'<p class="mute">No marked mistakes yet. When a recorded outcome misses the expectation, it shows up here.</p>'}`;
   drawWin();drawErr();drawScore()}
 function decRow(t){const st=t.strat&&STRATS[t.strat.k];const res=t.status==='closed'?`<span class="${t.win?'win':'loss'}">${t.sit==='skip'?(t.win?'right to skip':'missed a move'):(t.win?'win':'loss')} ${t.sit!=='skip'?pct(t.pnl):''}</span>`:'<span class="mute">open</span>';
-  return `<details class="dec"><summary><span class="sm mute">${fmtD(t.date||t.at)}</span><span><b>${t.sit==='skip'?'Stood aside':t.sit==='up'?'Long':'Short'}</b>${!counted(t)?' <span class="tag">'+(t.same?'same day, not counted':'late, not counted')+'</span>':''} · ${esc(t.headline||'')}</span>${res}</summary><div class="trace">
+  return `<details class="dec"><summary><span class="sm mute">${fmtD(t.date||t.at)}</span><span><b>${t.sit==='skip'?'Stood aside':t.sit==='up'?'Long':'Short'}</b>${!counted(t)?' <span class="tag">'+(t.same?'same entry day, not counted':t.old?'old news, learning only':'late, not counted')+'</span>':(t.learn?' <span class="tag">learning trade</span>':'')+(t.le?' <span class="tag">late entry</span>':'')} · ${esc(t.headline||'')}</span>${res}</summary><div class="trace">
   <p><b>Blended expectation:</b> ${t.v==null?'none (not enough data)':pct(t.v)} vs conviction bar ±${esc(t.thr)}% → ${t.sit==='skip'?'stand aside':'trade '+(t.sit==='up'?'long':'short')} for ${esc(HZ[t.hz]?.label||'')}</p>
   ${(t.parts||[]).length?`<p><b>Voices:</b> ${(t.parts||[]).map(p=>esc(p.name)+' '+pct(p.v)+' (weight '+Math.round(p.w*100)+'%)').join(' · ')}</p>`:''}
   ${(t.contrib||[]).length?`<p><b>Cues that pushed the brain:</b> ${(t.contrib||[]).map(c=>esc(cueName(c[0]))+' '+pct(c[1])).join(' · ')}</p>`:''}
+  ${t.learn?`<p><b>Learning trade:</b> no signal reached the trade bar for this day, so the app takes one small trade on the most important weaker signal, only to learn. It is not part of the readiness score.</p>`:''}${t.le?`<p><b>Late entry:</b> ${esc(lateText(t))}</p>`:''}${t.ent&&counted(t)&&t.sit!=='skip'?`<p><b>Entry:</b> the opening price on ${fmtD(t.ent)}, or the next trading day. Only the move after that counts.</p>`:''}
   ${beforeText(t,t.deal)?`<p><b>Known before the news:</b> ${esc(beforeText(t,t.deal))}.</p>`:''}
   ${t.deal&&t.deal.none?'<p><b>Option strategy:</b> none. Options cost too much for the move the app expects, so only the direction is tested.</p>':''}${st?`<p><b>Option strategy:</b> ${esc(st.name)} — ${esc(t.strat.why||'')}</p>`:''}
-  ${!counted(t)?(t.same?'<p class="sm mute">Another trade was already made for this same reaction day, so this one is shown but not counted (one price move should not be scored twice).</p>':'<p class="sm mute">This decision was made after the market could already react to the news, so it is shown but not counted in the live win rate.</p>'):''}${t.status==='closed'?`<p><b>Outcome:</b> stock moved ${pct(t.move)}${t.vsIndex?' versus the index':''} over ${esc(HZ[t.hz]?.label||'')}${t.raw!=null&&t.vsIndex?' (plain move '+pct(t.raw)+')':''}; after costs ${pct(t.pnl)}${t.optRet!=null?`; the chosen option strategy returned ${pct(t.optRet,0)} on risk (simulated)`:''}.</p>`:''}</div></details>`}
+  ${!counted(t)?(t.same?'<p class="sm mute">Another trade already starts at this same market open, so this one is shown but not counted (one price move should not be scored twice).</p>':t.old?`<p class="sm mute">The market already had ${t.lateN} trading days for this news, so there is no trade. The app still learns from how the price reacted.</p>`:'<p class="sm mute">This decision was made after the market could already react to the news, so it is shown but not counted in the live win rate.</p>'):''}${t.status==='closed'?`<p><b>Outcome:</b> stock moved ${pct(t.move)}${t.vsIndex?' versus the index':''} over ${esc(HZ[t.hz]?.label||'')}${t.from?`, from the ${t.how==='close'?'close':'opening price'} on ${fmtD(t.from)} to the close on ${fmtD(t.to)}`:''}${t.raw!=null&&t.vsIndex?' (plain move '+pct(t.raw)+')':''}; after costs ${pct(t.pnl)}${t.optRet!=null?`; the chosen option strategy returned ${pct(t.optRet,0)} on risk (simulated)`:''}.</p>`:''}</div></details>`}
 function stratBoard(s){const out=[];['up','down'].forEach(sit=>{const lr=learnedRank(s,sit);Object.entries(lr).forEach(([k,r])=>{if(STRATS[k]&&STRATS[k].dir===sit&&r.n>=1)out.push({k,sit,...r})})});return out.sort((a,b)=>b.rate-a.rate||b.avg-a.avg)}
 function lineChart(svg,series,opts={}){if(!svg)return;const W=Math.max(280,svg.clientWidth||svg.parentNode.clientWidth||600),H=+svg.getAttribute('height')||200;svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
   const Lm=34,R=opts.right?44:10,T=10,B=22,iw=W-Lm-R,ih=H-T-B;const n=Math.max(...series.map(z=>z.pts.length),0);if(n<2){svg.innerHTML=`<text x="${W/2}" y="${H/2}" text-anchor="middle" class="ax">${esc(opts.empty||'Not enough data yet')}</text>`;return}
@@ -605,7 +673,7 @@ function lineChart(svg,series,opts={}){if(!svg)return;const W=Math.max(280,svg.c
   if(opts.ref!=null)g+=`<line x1="${Lm}" x2="${Lm+iw}" y1="${Y(opts.ref)}" y2="${Y(opts.ref)}" class="z"/>`;
   series.forEach(z=>{let d='';z.pts.forEach((p,i)=>{if(p==null)return;d+=(d?'L':'M')+X(i).toFixed(1)+','+(z.right?YR(p):Y(p)).toFixed(1)});if(d)g+=`<path d="${d}" class="${z.cls}"/>`});
   g+=`<text x="${Lm}" y="${H-5}" class="ax">${esc(opts.x0||'first')}</text><text x="${Lm+iw}" y="${H-5}" text-anchor="end" class="ax">${esc(opts.x1||'latest')}</text>`;svg.innerHTML=g}
-function drawWin(){const s=cur();if(!s)return;let rows;if(UI.decF==='bt'){rows=(s.main.bt?.rows||[]).filter(r=>r.sit!=='skip').map(r=>({date:r.date,win:r.win,pnl:r.pnl}))}else rows=s.trades.filter(t=>counted(t)&&t.status==='closed'&&t.sit!=='skip').sort((a,b)=>String(a.date).localeCompare(String(b.date))).map(t=>({date:t.date,win:t.win,pnl:t.pnl||0}));
+function drawWin(){const s=cur();if(!s)return;let rows;if(UI.decF==='bt'){rows=(s.main.bt?.rows||[]).filter(r=>r.sit!=='skip').map(r=>({date:r.date,win:r.win,pnl:r.pnl}))}else rows=s.trades.filter(t=>strict(t)&&t.status==='closed'&&t.sit!=='skip').sort((a,b)=>String(a.date).localeCompare(String(b.date))).map(t=>({date:t.date,win:t.win,pnl:t.pnl||0}));
   let w=0,cum=0;const a=[],r10=[],eq=[];rows.forEach((x,i)=>{if(x.win)w++;cum+=x.pnl;a.push(w/(i+1)*100);const sl=rows.slice(Math.max(0,i-9),i+1);r10.push(sl.filter(z=>z.win).length/sl.length*100);eq.push(cum)});
   lineChart($('#winCh'),[{pts:a,cls:'l1'},{pts:r10,cls:'l2'},{pts:eq,cls:'l3',right:true}],{unit:'%',y0:0,y1:100,ref:50,right:true,x0:rows[0]?fmtD(rows[0].date):'',x1:rows.length?fmtD(rows[rows.length-1].date):'',empty:UI.decF==='bt'?'Run the backtest to see this':'Scored live decisions will draw here'});
   const n=$('#winNote');if(n)n.textContent=rows.length?`${rows.length} scored trades · overall ${Math.round(w/rows.length*100)}% wins · last 10: ${Math.round(r10[r10.length-1])}% · sum of % moves ${pct(cum)}`:''}
@@ -803,7 +871,7 @@ function addNews(s,items,r){const m=s.main;const norm=t=>String(t).toLowerCase()
       expected:{dir:validDir(ex.dir),low:lo,high:hi,horizon:String(ex.horizon||'1 week').slice(0,20),conf:String(ex.conf||'').slice(0,10),why:String(ex.why||'').slice(0,300)},actualSoFar:'',threat:String(it.threat||'').slice(0,300),source:safeUrl(it.source)||(r.sources[0]&&r.sources[0].url)||'',status:'new',ctx:{mood:ls&&ls.mood||'',macro:macroRegime(m)}};
     fillBefore(s,n);n.brainP=brain(s,n.date).n>=3?+predict(s,n,n.date).p1.toFixed(2):null;
     s.news.unshift(n);mark(pathItem(m.id,'news',n.id));fresh.push(n);added++}
-  if(m.auto.on!==false)fresh.sort((a,b)=>weightOf(b)-weightOf(a)).forEach(n=>openDecision(s,n));return added}
+  if(m.auto.on!==false)fresh.sort((a,b)=>(nowMs()>=reactStart(a.date))-(nowMs()>=reactStart(b.date))||weightOf(b)-weightOf(a)).forEach(n=>openDecision(s,n));return added}
 async function fetchSnap(st){const s=cur();const m=s.main;const prompt=`You are an equity analyst tracking market expectations. Today is ${today()}.
 Search the web for the current market expectations for ${who(m)}: latest share price${isBSE(m)?' on BSE':''} and valuation, analyst consensus estimates, target prices, ratings, management guidance, recent estimate revisions, the options-implied move and the at-the-money implied volatility (atmIv, in %) if the stock has options, and what the current price seems to assume.
 ${ONLYJSON} Use null when you cannot find a number. Consensus money values are strings with units (for example "₹4,210 cr").
@@ -831,12 +899,12 @@ effect is an integer from -2 (a rise hurts the stock a lot) to 2 (a rise helps a
   d.factors.forEach(x=>{const f=m.macro.factors.find(y=>y.key===x.key);if(!f)return;f.reading=String(x.reading||'').slice(0,140);const t=String(x.trend||'').toLowerCase();f.trend=t.startsWith('ris')?'rising':t.startsWith('fal')?'falling':t?'stable':'';const e=clamp(Math.round(num(x.effect)||0),-2,2);f.aiEffect=e;if(!num(f.effect))f.effect=e;f.why=String(x.why||'').slice(0,240)});
   m.macro.sector=(Array.isArray(d.sector)?d.sector:[]).slice(0,6).map(x=>({name:String(x.name||'').slice(0,80),reading:String(x.reading||'').slice(0,120),trend:String(x.trend||'').slice(0,10),why:String(x.why||'').slice(0,240)}));m.macro.summary=String(d.summary||'').slice(0,700);m.macro.sources=urlsFrom(d.sources,r.sources);m.macro.at=new Date().toISOString();mark(pathMain(m.id))}
 // the AI forecast the share price over its own horizon: judge it only once that move is known (re-judged when more prices come in)
-function judge(n){const a=actFor(n),e=n.expected,why=[];let bad=false;const b1=n.actual?mvA(n.actual,1):null;if(a==null&&b1==null)return;
-  if(a!=null&&e&&e.dir){const da=dirOf(a);if(da!==e.dir){bad=true;why.push(`AI said ${e.dir}, the price went ${da} (${pct(a)})`)}}
-  if(a!=null&&e&&e.low!=null&&e.high!=null&&(a<e.low-2||a>e.high+2)){bad=true;why.push(`move ${pct(a)} was outside the AI range ${pct(e.low)} to ${pct(e.high)}`)}
+function judge(n,s,ask){const a=ownAct(s,n),e=n.expected,why=[];let bad=false;const ev=n.eventId&&s.events.find(x=>x.id===n.eventId),b1=ev&&mvS(s,ev,1)!=null?mvS(s,ev,1):n.actual?mvA(n.actual,1):null;if(a==null&&b1==null)return ask?true:undefined;
+  if(a!=null&&e&&e.dir){const da=dirOf(a);if(da!==e.dir){bad=true;why.push(`AI said ${e.dir}, its own part of the price move was ${da} (${pct(a)})`)}}
+  if(a!=null&&e&&e.low!=null&&e.high!=null&&(a<e.low-2||a>e.high+2)){bad=true;why.push(`its own part of the move, ${pct(a)}, was outside the AI range ${pct(e.low)} to ${pct(e.high)}`)}
   // the brain forecasts the next-day move versus the index, so compare it with that
   if(n.brainP!=null&&b1!=null&&Math.abs(b1-n.brainP)>4){bad=true;why.push(`brain expected ${pct(n.brainP)} next day (vs index), it was ${pct(b1)}`)}
-  n.mistake=bad;n.mistakeWhy=why.join('; ')}
+  if(ask)return bad;n.mistake=bad;n.mistakeWhy=why.join('; ')}
 function linkEvent(s,n){const e=n.eventId&&s.events.find(x=>x.id===n.eventId);if(!e)return;e.hs=!!n.hs;if(!e.sp&&n.sp)e.sp=n.sp;if(e.sz==null&&n.sz!=null)e.sz=n.sz;if(usable(n.actual)){if(!(e.src==='csv'&&seriesCovers(s,e.date))){e.a1=n.actual.a1??null;e.a5=n.actual.a5??null;e.a20=n.actual.a20??null;e.m1=n.actual.m1??null;e.m5=n.actual.m5??null;e.m20=n.actual.m20??null;e.src=n.actual.src}}e.mistake=!!n.mistake;if(n.lesson&&!e.lesson)e.lesson=n.lesson;mark(pathItem(s.main.id,'events',e.id))}
 function saveNewsEvent(s,n){if(n.eventId&&s.events.find(x=>x.id===n.eventId))return;
   const twin=s.events.find(x=>!x.fromNews&&x.date&&Math.abs(daysBetween(x.date,n.date))<=2&&simText(x.title,n.headline)>=0.4);
@@ -844,7 +912,7 @@ function saveNewsEvent(s,n){if(n.eventId&&s.events.find(x=>x.id===n.eventId))ret
   const e={id:uid(),date:n.date,title:n.headline,category:n.category,surprise:n.surprise,summary:n.summary,expDir:n.expected?.dir||'',expLow:n.expected?.low??null,expHigh:n.expected?.high??null,expHz:n.expected?.horizon||'',hs:!!n.hs,ctx:n.ctx||{},pre20:n.pre20??null,pre20x:n.pre20x??null,sp:n.sp||null,sz:n.sz??null,brainP:n.brainP??null,source:n.source||'',lesson:n.lesson||'',fromNews:n.id,src:''};
   if(!(seriesCovers(s,e.date)&&applyMoves(s,e))&&usable(n.actual)){e.m1=n.actual.m1??null;e.a1=n.actual.a1??null;e.a5=n.actual.a5??null;e.a20=n.actual.a20??null;e.m5=n.actual.m5??null;e.m20=n.actual.m20??null;e.src=n.actual.src}
   s.events.push(e);n.eventId=e.id;n.status='saved';mark(pathItem(s.main.id,'events',e.id));mark(pathItem(s.main.id,'news',n.id))}
-function setOutcome(s,n,a,quiet){n.actual=a;judge(n);if(!n.eventId)saveNewsEvent(s,n);linkEvent(s,n);mark(pathItem(s.main.id,'news',n.id));if(!quiet)resolveDecisions(s)}
+function setOutcome(s,n,a,quiet){n.actual=a;if(!n.eventId)saveNewsEvent(s,n);linkEvent(s,n);judge(n,s);{const e=s.events.find(x=>x.id===n.eventId);if(e)e.mistake=!!n.mistake}mark(pathItem(s.main.id,'news',n.id));if(!quiet)resolveDecisions(s)}
 function csvOutcome(s,date){const m=movesAt(rowsFor(s,'stock'),date);if(!m||m.m1==null)return null;const b=idxSame(rowsFor(s,'index'),m);
   const adj=h=>b&&b['m'+h]!=null&&m['m'+h]!=null?m['m'+h]-b['m'+h]:null;return{m1:m.m1,m5:m.m5,m20:m.m20,a1:adj(1),a5:adj(5),a20:adj(20),src:'csv'}}
 function refreshOutcomes(s){const rs=rowsFor(s,'stock');if(rs.length<3)return 0;let k=0;
@@ -854,7 +922,7 @@ function refreshOutcomes(s){const rs=rowsFor(s,'stock');if(rs.length<3)return 0;
   s.events.forEach(e=>{if(!e.date||e.src==='manual')return;if(e.src==='csv'&&e.m1!=null&&e.m5!=null&&e.m20!=null)return;const o=[e.m1,e.m5,e.m20,e.src].join('|');if(applyMoves(s,e)&&[e.m1,e.m5,e.m20,e.src].join('|')!==o){mark(pathItem(s.main.id,'events',e.id));k++}});return k}
 function processPending(s){if(!s)return 0;const m=s.main;let k=0;
   s.events.forEach(e=>{if(e.date&&fillBefore(s,e))mark(pathItem(m.id,'events',e.id))});s.news.forEach(n=>{if(n.status!=='dismissed'&&n.date&&fillBefore(s,n))mark(pathItem(m.id,'news',n.id))});
-  s.news.forEach(n=>{if(n.status==='dismissed')return;let ch=false;if(n.hs==null&&n.date){const f=n.fetchedAt?Date.parse(n.fetchedAt):Date.parse((n.fetched||today())+'T16:00:00+05:30');n.hs=f>=reactStart(n.date);ch=true}if(!n.ctx||typeof n.ctx!=='object'){const ls=latestSnap(s);n.ctx={mood:ls&&ls.mood||'',macro:macroRegime(m)};ch=true}
+  [...s.news].sort((a,b)=>(nowMs()>=reactStart(a.date))-(nowMs()>=reactStart(b.date))).forEach(n=>{if(n.status==='dismissed')return;let ch=false;if(n.hs==null&&n.date){const f=n.fetchedAt?Date.parse(n.fetchedAt):Date.parse((n.fetched||today())+'T16:00:00+05:30');n.hs=f>=reactStart(n.date);ch=true}if(!n.ctx||typeof n.ctx!=='object'){const ls=latestSnap(s);n.ctx={mood:ls&&ls.mood||'',macro:macroRegime(m)};ch=true}
     if(n.brainP==null&&brain(s,n.date).n>=3){n.brainP=+predict(s,n,n.date).p1.toFixed(2);ch=true}if(ch)mark(pathItem(m.id,'news',n.id));
     if(m.auto.on!==false&&!s.trades.some(t=>t.auto&&t.newsId===n.id)&&daysBetween(n.fetched||n.date,today())<=30){if(openDecision(s,n))k++}});
   k+=refreshOutcomes(s);k+=clearSideMistakes(s);k+=resolveDecisions(s);return k}
@@ -1062,18 +1130,18 @@ function start(d){d=d||{};loadLocal();if(Array.isArray(d.chat))UI.chat=d.chat.sl
    Most points need PROVEN results on fair paper trades, so the score cannot be reached by reading alone. */
 function readyScore(s){const cl=x=>Math.max(0,Math.min(1,isFinite(x)?x:0));const b=brain(s),cal=aiCal(s),vs=baselines(s),a=vs.app||{},parts=[];
   const add=(name,max,frac,how)=>parts.push({name,max,pts:+(max*cl(frac)).toFixed(1),how});
-  const tr=s.trades.filter(t=>counted(t)&&t.status==='closed'&&t.sit!=='skip').sort((x,y)=>String(x.date).localeCompare(String(y.date))).map(t=>num(t.pnl)||0);
-  const n=tr.length,mu=n?tr.reduce((p,x)=>p+x,0)/n:0,sd=n>1?Math.sqrt(tr.reduce((p,x)=>p+(x-mu)**2,0)/(n-1)):0,tt=sd>0?mu/(sd/Math.sqrt(n)):0;
+  const tl=s.trades.filter(t=>strict(t)&&t.status==='closed'&&t.sit!=='skip').sort((x,y)=>String(x.date).localeCompare(String(y.date))),tr=tl.map(t=>num(t.pnl)||0),ne=sepCount(s,tl);
+  const n=tr.length,mu=n?tr.reduce((p,x)=>p+x,0)/n:0,sd=n>1?Math.sqrt(tr.reduce((p,x)=>p+(x-mu)**2,0)/(n-1)):0,tt=sd>0?mu/(sd/Math.sqrt(ne)):0;
   const bestRate=Math.max(vs.long?.rate??0,vs.short?.rate??0,50),bestAvg=Math.max(vs.long?.avg??0,vs.short?.avg??0,0);
   const edge=n?0.35*cl(((a.rate??0)-bestRate)/15)+0.35*cl(((a.avg??0)-bestAvg)/1)+0.30*cl(tt/2.5):0;
-  add('Proven trading edge',40,cl(n/50)*edge,n<50?`Needs ${50-n} more fair paper trades (has ${n}). Then it must beat always-buy, always-sell and a coin flip clearly.`:edge<0.9?`Its ${n} trades do not yet beat the simple rules by a clear, steady margin.`:'Strong: keep it up.');
+  add('Proven trading edge',40,cl(ne/50)*edge,ne<50?`Needs ${Math.ceil(50-ne)} more fair paper trades (has ${n}${ne<n?`, worth ${ne} separate ones: trades that overlap share the same price move, and it counts once`:''}). Then it must beat always-buy, always-sell and a coin flip clearly.`:edge<0.9?`Its ${n} trades do not yet beat the simple rules by a clear, steady margin.`:'Strong: keep it up.');
   const l10=tr.slice(-10),w10=l10.filter(x=>x>0).length;
   add('Recent form (last 10 trades)',10,cl(l10.length/10)*cl(((l10.length?w10/l10.length*100:0)-50)/20),l10.length<10?`Needs 10 scored trades (has ${l10.length}).`:`Last 10: ${w10} wins. Full points at 7+ wins.`);
-  const n5=b.nH?b.nH[5]:0,sk=b.maeH&&b.maeH[5]!=null&&b.zeroH&&b.zeroH[5]?1-b.maeH[5]/b.zeroH[5]:0;
-  add('Forecast skill (1-week moves)',15,cl(n5/40)*cl(sk/0.4),n5<40?`Needs 40 events with known 1-week moves (has ${n5}).`:`Its 1-week forecasts miss ${Math.round((1-sk)*100)}% as much as guessing "no move". Full points at 60%.`);
+  const n5=b.days5||0,sk=b.maeH&&b.maeH[5]!=null&&b.zeroH&&b.zeroH[5]?1-b.maeH[5]/b.zeroH[5]:0;
+  add('Forecast skill (1-week moves)',15,cl(n5/40)*cl(sk/0.4),n5<40?`Needs 40 different news days with known 1-week moves (has ${n5}).`:`Its 1-week forecasts miss ${Math.round((1-sk)*100)}% as much as guessing "no move". Full points at 60%.`);
   add('AI judgment',10,cl(cal.n/20)*cl(((cal.rate??0)-50)/25),cal.n<20?`Needs 20 fair AI forecasts with known results (has ${cal.n}).`:`AI direction right ${cal.rate}% of the time. Full points at 75%.`);
   const mp=mastery(s).pct;add('Knowledge (study tasks)',10,mp/100,mp<100?`${mp}% of study tasks done. The app works through them by itself every day.`:'All study tasks done.');
-  add('Memory of past events',10,b.n/80,b.n<80?`${b.n} events with known price reactions. Full points at 80.`:'Full.');
+  add('Memory of past events',10,b.days/80,b.days<80?`${b.days} different news days with known price reactions. Full points at 80.`:'Full.');
   const mis=s.news.filter(x=>x.mistake),cov=mis.filter(x=>len(x.lesson)).length;
   add('Learning from mistakes',5,cl(mis.length/5)*(mis.length?cov/mis.length:0),mis.length?`${cov} of ${mis.length} mistakes studied with a lesson.`:'No mistakes scored yet.');
   const score=+parts.reduce((p,x)=>p+x.pts,0).toFixed(1);
@@ -1104,26 +1172,26 @@ const FUND={cap:1000000,learn:0.25,max:1,maxPos:20,soft:5,hard:10};
 const ninv=p=>{let a=-8,b=8;for(let i=0;i<60;i++){const m=(a+b)/2;if(ncdf(m)<p)a=m;else b=m}return(a+b)/2};
 const sdOf=a=>{if(a.length<2)return null;const m=mean(a);return Math.sqrt(a.reduce((t,x)=>t+(x-m)**2,0)/(a.length-1))};
 function volOf(s,n){const r=rowsFor(s,'stock').slice(-(n+1));if(r.length<Math.min(n,20)+1)return null;return sdOf(r.slice(1).map((x,i)=>Math.log(x[1]/r[i][1])*100))} // % a day
-const fairClosed=s=>s.trades.filter(t=>counted(t)&&t.status==='closed'&&t.sit!=='skip'&&num(t.pnl)!=null).sort((a,b)=>String(a.closed||a.date).localeCompare(String(b.closed||b.date))||String(a.date).localeCompare(String(b.date)));
+const fairClosed=(s,all)=>s.trades.filter(t=>(all?counted(t):strict(t))&&t.status==='closed'&&t.sit!=='skip'&&num(t.pnl)!=null).sort((a,b)=>String(a.closed||a.date).localeCompare(String(b.closed||b.date))||String(a.date).localeCompare(String(b.date)));
 function fundBook(s){let eq=FUND.cap,peak=eq,maxDD=0;const curve=[];fairClosed(s).filter(t=>num(t.size)>0).forEach(t=>{const g=FUND.cap*t.size/100*t.pnl/100;eq+=g;peak=Math.max(peak,eq);maxDD=Math.max(maxDD,(1-eq/peak)*100);curve.push({date:t.closed||t.date,eq:Math.round(eq)})});return{eq:Math.round(eq),ret:(eq/FUND.cap-1)*100,dd:(1-eq/peak)*100,maxDD,curve,n:curve.length}}
 // decided when the trade is made and stored on it, so later results can never change an old bet
 function fundSize(s,d,hz){if(d.sit==='skip'||d.v==null)return null;const dv=volOf(s,60)||2.5,wk=dv*Math.sqrt(HZ[hz].d),b=brain(s),err=Math.max(wk,1.25*((b.maeH&&b.maeH[HZ[hz].d])||0));
-  const p0=clamp(ncdf(Math.abs(d.v)/err),0.5,0.9),p=clamp(0.5+(p0-0.5)*sureScale().k,0.5,0.9),tr0=fairClosed(s),tr=tr0.map(t=>t.pnl),n=tr.length,mu=n?mean(tr):0,sd=sdOf(tr)||0;let risk=FUND.learn,why='learning size until 30 fair trades are scored';
+  const p0=clamp(ncdf(Math.abs(d.v)/err),0.5,0.9),p=clamp(0.5+(p0-0.5)*sureScale().k,0.5,0.9),tr0=fairClosed(s),tr=tr0.map(t=>t.pnl),n=sepCount(s,tr0),mu=n?mean(tr):0,sd=sdOf(tr)||0;let risk=FUND.learn,why='learning size until 30 fair trades are scored';
   if(n>=30&&sd>0){const k=mu/(sd*sd)*100*(n/(n+30));if(k>0){risk=clamp(0.25*k*wk,0.1,FUND.max);why='quarter Kelly on its own record, shrunk for the small sample'}else{risk=0.1;why='no edge in its record yet: smallest size'}}
   const bk=fundBook(s);if(bk.dd>=FUND.hard){risk=Math.min(risk,0.1);why='book is down 10% or more from its peak: smallest size'}else if(bk.dd>=FUND.soft){risk/=2;why+='; halved because the book is down 5% or more from its peak'}
   const mk=moodAt(s,today()),mt=mk?tr0.filter(t=>t.mkt&&t.mkt.trend===mk.trend):[];if(mt.length>=15&&mean(mt.map(t=>t.pnl))<0){risk/=2;why+=`; halved because its calls have lost money in a ${mk.trend} market`}
   return{p:+p.toFixed(3),p0:+p0.toFixed(3),size:+Math.min(FUND.maxPos,risk/wk*100).toFixed(1),risk:+risk.toFixed(2),sizeWhy:why}}
-function fundView(s){const tr=fairClosed(s),x=tr.map(t=>t.pnl),n=x.length,m=n?mean(x):0,sd=sdOf(x),sr=sd?m/sd:0,bk=fundBook(s);
+function fundView(s){const tr=fairClosed(s),x=tr.map(t=>t.pnl),n=x.length,ne=sepCount(s,tr),m=n?mean(x):0,sd=sdOf(x),sr=sd?m/sd:0,bk=fundBook(s);
   // skill: do bigger forecasts go with bigger moves? (all fair decisions, also the ones it skipped)
   const f=s.trades.filter(t=>counted(t)&&t.status==='closed'&&num(t.v)!=null&&num(t.move)!=null);let ic=null;if(f.length>=10){const a=f.map(t=>+t.v),b=f.map(t=>+t.move),ma=mean(a),mb=mean(b),sa=sdOf(a),sb=sdOf(b);if(sa&&sb)ic=a.reduce((t,v,i)=>t+(v-ma)*(b[i]-mb),0)/(a.length-1)/sa/sb}
   const span=f.length>1?Math.max(30,daysBetween(f.map(t=>t.date).sort()[0],today())):null,breadth=span?f.length/span*365:null;
   // chance that the true edge is above zero, after allowing for how many settings the app has tried on past data
-  let real=null;if(n>=10&&sd){const z=x.map(v=>(v-m)/sd),sk=mean(z.map(v=>v**3)),ku=mean(z.map(v=>v**4)),N=1+4*((s.main.auto.tuneLog||[]).length),g=0.5772;const sr0=N>1?Math.sqrt(1/(n-1))*((1-g)*ninv(1-1/N)+g*ninv(1-1/(N*Math.E))):0;const den=1-sk*sr+(ku-1)/4*sr*sr;if(den>0)real=ncdf((sr-sr0)*Math.sqrt(n-1)/Math.sqrt(den))*100}
+  let real=null;if(ne>=10&&sd){const z=x.map(v=>(v-m)/sd),sk=mean(z.map(v=>v**3)),ku=mean(z.map(v=>v**4)),N=1+4*((s.main.auto.tuneLog||[]).length),g=0.5772;const sr0=N>1?Math.sqrt(1/(ne-1))*((1-g)*ninv(1-1/N)+g*ninv(1-1/(N*Math.E))):0;const den=1-sk*sr+(ku-1)/4*sr*sr;if(den>0)real=ncdf((sr-sr0)*Math.sqrt(ne-1)/Math.sqrt(den))*100}
   const hit=t=>((t.sit==='up'?1:-1)*num(t.move)>0?1:0),pr=tr.filter(t=>num(t.p)!=null&&num(t.move)!=null),brier=pr.length?mean(pr.map(t=>(t.p-hit(t))**2)):null,said=pr.length?mean(pr.map(t=>t.p))*100:null,got=pr.length?mean(pr.map(hit))*100:null;
   const rt=pr.filter(t=>t.red&&num(t.red.p)!=null),red=rt.length?{n:rt.length,brier:mean(rt.map(t=>(t.red.p-hit(t))**2)),app:mean(rt.map(t=>(t.p-hit(t))**2))}:null;
   const v20=volOf(s,20),v60=volOf(s,60),Y=Math.sqrt(252),ls=latestSnap(s),om=s.main.optMkt,iv=om&&num(om.iv)&&daysBetween(om.day,today())<=6?num(om.iv):ls&&num(ls.atmIv)>=8&&num(ls.atmIv)<=150&&daysBetween(String(ls.asOf||ls.at||'').slice(0,10),today())<=14?num(ls.atmIv):null,rv=v20&&v60?(v20+v60)/2*Y:null,r=iv&&rv?iv/rv:null;
   const opt=r==null?null:{iv,rv,ratio:r,text:r>1.2?'Options are expensive: buyers pay extra, so spreads suit better than plain calls or puts.':r<0.9?'Options are cheap compared with recent moves: buying options costs less than usual.':'Options are priced about fairly.'};
-  const vs=baselines(s),pc=practice(),rh=rehearsals(s),tests=[['50 or more fair trades scored (practice stocks count half, at least 25 on BSE)',n>=25&&n+pc.n/2>=50,n+' + '+pc.n+' practice'],['Beats the simple rules',vs.verdict.code==='beating',vs.verdict.code==='early'?'too early':vs.verdict.code],['95%+ chance the edge is real, not luck',real!=null&&real>=95,real==null?'needs 10 trades':real.toFixed(0)+'%'],['Forecast skill (IC) of 0.05 or more',ic!=null&&f.length>=50&&ic>=0.05,ic==null?'needs 10 decisions':ic.toFixed(2)+' on '+f.length],['Honest probabilities (Brier below 0.25)',brier!=null&&pr.length>=30&&brier<0.25,brier==null?'none scored yet':brier.toFixed(3)+' on '+pr.length],['Worst fall of the paper book under 10%',bk.n>=30&&bk.maxDD<FUND.hard,bk.n?bk.maxDD.toFixed(1)+'%':'no sized trades yet'],['5 or more big-trade rehearsals at real option prices, in profit overall',rh.n>=5&&rh.sum>0,rh.n?rh.n+' done, ₹'+Math.round(rh.sum).toLocaleString('en-IN'):'none finished yet']];
+  const vs=baselines(s),pc=practice(),rh=rehearsals(s),tests=[['50 or more fair trades scored (practice stocks count half, at least 25 on BSE)',ne>=25&&ne+pc.ne/2>=50,n+(ne<n?' (worth '+ne+' separate)':'')+' + '+pc.n+(pc.ne<pc.n?' (worth '+pc.ne+')':'')+' practice'],['Beats the simple rules',vs.verdict.code==='beating',vs.verdict.code==='early'?'too early':vs.verdict.code],['95%+ chance the edge is real, not luck',real!=null&&real>=95,real==null?'needs 10 trades':real.toFixed(0)+'%'],['Forecast skill (IC) of 0.05 or more',ic!=null&&sepCount(s,f)>=25&&f.length>=50&&ic>=0.05,ic==null?'needs 10 decisions':ic.toFixed(2)+' on '+f.length],['Honest probabilities (Brier below 0.25)',brier!=null&&pr.length>=30&&brier<0.25,brier==null?'none scored yet':brier.toFixed(3)+' on '+pr.length],['Worst fall of the paper book under 10%',bk.n>=30&&bk.maxDD<FUND.hard,bk.n?bk.maxDD.toFixed(1)+'%':'no sized trades yet'],['5 or more big-trade rehearsals at real option prices, in profit overall',rh.n>=5&&rh.sum>0,rh.n?rh.n+' done, ₹'+Math.round(rh.sum).toLocaleString('en-IN'):'none finished yet']];
   return{n,ic,breadth,ir:ic!=null&&breadth?ic*Math.sqrt(breadth):null,real,brier,said,got,red,opt,book:bk,tests,passed:tests.filter(t=>t[1]).length}}
 function fundHTML(s){const v=fundView(s),b=v.book,op=s.trades.filter(t=>counted(t)&&t.status==='open'&&num(t.size)>0),rs=n=>'₹'+Math.round(n).toLocaleString('en-IN');
   return `<h2>Fund desk</h2><p class="mute sm">Rules that professional funds use, tested on paper money. The app must pass all ${v.tests.length} tests before it can call itself ready.</p>
@@ -1146,16 +1214,16 @@ function moodTable(s){const out={};const add=(m,p,w)=>{if(!m)return;[m.trend,m.v
 /* ---------- exit rules: tested on daily closes, never on the best price of the day ---------- */
 const EXITS=[{d:5},{d:3},{d:10},{d:20},{d:5,s:3},{d:10,s:3},{d:10,s:5},{d:20,s:5},{d:10,g:5},{d:20,g:8},{d:10,s:3,g:6},{d:20,s:5,g:10}];
 const exitName=x=>`hold ${x.d} days`+(x.s?`, stop at -${x.s}%`:'')+(x.g?`, take profit at +${x.g}%`:'');
-function exitPath(s,date,dir){const rs=rowsFor(s,'stock'),mp=new Map(rowsFor(s,'index')),i=idxOn(rs,date);if(i<1||i+19>=rs.length||daysBetween(rs[i-1][0],date)>10)return null;const b=rs[i-1][1],ib=mp.get(rs[i-1][0]);if(!ib)return null;const p=[];for(let j=0;j<20;j++){const x=mp.get(rs[i+j][0]);if(!x)return null;p.push(dir*((rs[i+j][1]/b-1)-(x/ib-1))*100)}return p}
+function exitPath(s,date,dir){const rs=rowsFor(s,'stock'),mp=new Map(rowsFor(s,'index')),i=idxOn(rs,date);if(i<1||i+19>=rs.length||daysBetween(rs[i-1][0],date)>10)return null;const o=opensOf(s,'stock').get(rs[i][0]),io=opensOf(s,'index').get(rs[i][0]),b=o&&io?o:rs[i-1][1],ib=o&&io?io:mp.get(rs[i-1][0]);if(!ib)return null;const p=[];for(let j=0;j<20;j++){const x=mp.get(rs[i+j][0]);if(!x)return null;p.push(dir*((rs[i+j][1]/b-1)-(x/ib-1))*100)}return p}
 function exitRun(p,x){for(let j=0;j<x.d;j++)if((x.s&&p[j]<=-x.s)||(x.g&&p[j]>=x.g))return p[j];return p[x.d-1]}
-function exitLab(s){const m=s.main,seen=new Set(),ps=[];[...fairClosed(s).map(t=>[t.date,t.sit]),...(m.bt?.rows||[]).filter(r=>r.sit!=='skip').map(r=>[r.date,r.sit])].sort((a,b)=>a[0]<b[0]?-1:1).forEach(([d,k])=>{if(seen.has(d))return;seen.add(d);const p=exitPath(s,d,k==='up'?1:-1);if(p)ps.push(p)});
+function exitLab(s){const m=s.main,seen=new Set(),ps=[];[...fairClosed(s,true).map(t=>[entOf(t),t.sit]),...(m.bt?.rows||[]).filter(r=>r.sit!=='skip').map(r=>[r.date,r.sit])].sort((a,b)=>a[0]<b[0]?-1:1).forEach(([d,k])=>{if(seen.has(d))return;seen.add(d);const p=exitPath(s,d,k==='up'?1:-1);if(p)ps.push(p)});
   const cost=num(m.auto.cost)??0.1,av=(a,x)=>a.length?mean(a.map(p=>exitRun(p,x)-cost)):null,h=Math.floor(ps.length/2),rows=EXITS.map(x=>({...x,avg:av(ps,x),a:av(ps.slice(0,h),x),b:av(ps.slice(h),x),win:ps.length?Math.round(ps.filter(p=>exitRun(p,x)-cost>0).length/ps.length*100):null})),base=rows[0];
   // adopted only with 30+ cases, a gain of 0.3% or more per trade, and a gain in BOTH halves of the data
   const best=ps.length>=30?rows.slice(1).filter(r=>r.avg-base.avg>=0.3&&r.a>base.a&&r.b>base.b).sort((a,b)=>b.avg-a.avg)[0]||null:null;m.exits={at:today(),n:ps.length,rows:rows.map(r=>({...r,avg:r.avg==null?null:+r.avg.toFixed(2),a:undefined,b:undefined})),best:best?{d:best.d,s:best.s||null,g:best.g||null}:null};mark(pathMain(m.id));return m.exits}
 /* ---------- real option prices (NSE end-of-day file, collected by the Worker every night) ----------
    A fair paper trade buys its option strategy at the next OPENING price of each leg, with 2% slippage, and is valued at real closing prices. */
 const legRow=(c,l)=>c.rows.find(r=>r[0]===l.exp&&r[1]===l.t&&r[2]===l.k),SLIP=0.02;
-function openReal(s,t,k,cs){const i=cs.findIndex(c=>c.day>=t.date),c=cs[i],pv=cs[i-1];if(!c)return null;if(!pv||daysBetween(t.date,c.day)>4)return{none:'no NSE option prices for that day'};const st=STRATS[k];
+function openReal(s,t,k,cs){const i=cs.findIndex(c=>c.day>=entOf(t)),c=cs[i],pv=cs[i-1];if(!c)return null;if(!pv||daysBetween(entOf(t),c.day)>4)return{none:'no NSE option prices for that day'};const st=STRATS[k];
   const day=t.hz==='1m'?25:12,exp=[...new Set(c.rows.map(r=>r[0]))].sort().find(e=>daysBetween(c.day,e)>=day);if(!exp)return{none:'no suitable expiry'};
   const S=pv.spot,T=daysBetween(c.day,exp)/365,ks=[...new Set(c.rows.filter(r=>r[0]===exp).map(r=>r[2]))].sort((a,b)=>a-b),step=ks.length>1?Math.min(...ks.slice(1).map((x,j)=>x-ks[j])):0;
   const want=st.legs(strikesFor(S,step,S*((num(pv.iv)||35)/100)*Math.sqrt(T))),legs=[];for(const l of want){const r=c.rows.filter(r=>r[0]===exp&&r[1]===l.t&&r[3]>0&&r[7]>0).sort((a,b)=>Math.abs(a[2]-l.k)-Math.abs(b[2]-l.k))[0];if(!r||Math.abs(r[2]/l.k-1)>0.04)return{none:'the option did not trade that morning'};legs.push({side:l.side,t:l.t,k:r[2],exp,in:+(r[3]*(l.side==='buy'?1+SLIP:1-SLIP)).toFixed(2)})}
@@ -1168,13 +1236,13 @@ function valueOptions(s){const C=(self.claude&&self.claude.official)||null;if(!C
   const wall=t=>{const r=c.rows.filter(r=>r[1]===t).sort((a,b)=>b[6]-a[6])[0];return r&&r[6]?r[2]:null};
   m.optMkt={day:c.day,spot:c.spot,lot:c.lot,iv,rank,pcr:c.pcr,ex,callWall:wall('C'),putWall:wall('P'),days:(C.feed&&C.feed.days)||cs.length};s.series.iv={id:'iv',rows:ivs,at:today()};mark(pathItem(m.id,'series','iv'));mark(pathMain(m.id));
   const x=m.exits&&m.exits.best,lim=num(m.plan.maxLoss)||25000;
-  s.trades.filter(t=>counted(t)&&(t.sit==='up'||t.sit==='down')&&t.strat&&STRATS[t.strat.k]&&t.date<=c.day).forEach(t=>{let ch=false;const hd=(HZ[t.hz]||HZ['1w']).d;
+  s.trades.filter(t=>counted(t)&&(t.sit==='up'||t.sit==='down')&&t.strat&&STRATS[t.strat.k]&&entOf(t)<=c.day).forEach(t=>{let ch=false;const hd=(HZ[t.hz]||HZ['1w']).d;
     if(!t.real){const key={pec:'lc',pep:'lp'}[t.strat.k]||t.strat.k,o=openReal(s,t,key,cs);if(o){t.real=o;ch=true}}
     if(t.real&&t.real.legs&&t.real.ret==null){const n0=t.real.marks.length;markReal(t.real,cs,(r,n,e)=>n>=hd||e);ch=ch||t.real.marks.length!==n0}
     // the strategy ranking learns from the real result instead of the formula
     if(t.real&&t.real.ret!=null&&t.cf&&!t.optReal){t.cf[t.strat.k]=t.real.ret;t.optRet=t.real.ret;t.optReal=true;ch=true}
     // rehearsal of the big trade: always a spread, whole lots, never more than the maximum loss
-    if(!t.reh&&num(t.p)>=0.6){const o=openReal(s,t,t.sit==='up'?'bcs':'bps',cs);if(o){if(o.legs){o.lots=Math.floor(lim/(o.net*o.lot||Infinity));o.limit=lim;if(o.lots<1){o.none='one lot would risk more than the ₹'+lim.toLocaleString('en-IN')+' limit';delete o.legs}}t.reh=o;ch=true}}
+    if(!t.reh&&!t.learn&&num(t.p)>=0.6){const o=openReal(s,t,t.sit==='up'?'bcs':'bps',cs);if(o){if(o.legs){o.lots=Math.floor(lim/(o.net*o.lot||Infinity));o.limit=lim;if(o.lots<1){o.none='one lot would risk more than the ₹'+lim.toLocaleString('en-IN')+' limit';delete o.legs}}t.reh=o;ch=true}}
     if(t.reh&&t.reh.legs&&t.reh.ret==null){const n0=t.reh.marks.length;if(markReal(t.reh,cs,(r,n,e)=>r<=-50||r>=100||n>=((x&&x.d)||hd)||e))t.reh.pnl=Math.round((t.reh.out-t.reh.net)*t.reh.lot*t.reh.lots);ch=ch||t.reh.marks.length!==n0}
     if(ch){mark(pathItem(m.id,'trades',t.id));k++}});return k}
 function rehearsals(s){const a=s.trades.filter(t=>counted(t)&&t.reh&&t.reh.legs),d=a.filter(t=>t.reh.ret!=null);return{open:a.filter(t=>t.reh.ret==null),done:d,n:d.length,wins:d.filter(t=>t.reh.pnl>0).length,sum:d.reduce((p,t)=>p+t.reh.pnl,0),worst:d.length?Math.min(...d.map(t=>t.reh.pnl)):null}}
@@ -1182,7 +1250,7 @@ function realStats(s){const a=s.trades.filter(t=>counted(t)&&t.real&&t.real.ret!
 /* ---------- practice stocks: same method, same rules, more trades to learn from ---------- */
 const PEERS=[['MCX','Multi Commodity Exchange of India','commodity exchange'],['CDSL','Central Depository Services (India)','securities depository'],['ANGELONE','Angel One','stock broker']];
 function makePeers(b){PEERS.forEach(([id,name,sector])=>{if(ST.stocks[id]||(b.main.peersOff||[]).includes(id))return;ST.stocks[id]=normStock({main:{id,ticker:id,symbol:id,name,sector,index:b.main.index||'Nifty 50',peer:true,created:today()}});mark(pathMain(id))})}
-function practice(){const o=Object.values(ST.stocks).filter(x=>x.main.peer).map(x=>{const t=fairClosed(x).map(z=>z.pnl);return{name:x.main.ticker,n:t.length,win:t.filter(z=>z>0).length,sum:t.reduce((a,z)=>a+z,0),open:x.trades.filter(z=>counted(z)&&z.status==='open'&&z.sit!=='skip').length}});const n=o.reduce((a,x)=>a+x.n,0);return{list:o,n,win:n?Math.round(o.reduce((a,x)=>a+x.win,0)/n*100):null,avg:n?o.reduce((a,x)=>a+x.sum,0)/n:null}}
+function practice(){const o=Object.values(ST.stocks).filter(x=>x.main.peer).map(x=>{const f=fairClosed(x),t=f.map(z=>z.pnl);return{name:x.main.ticker,n:t.length,ne:sepCount(x,f),win:t.filter(z=>z>0).length,sum:t.reduce((a,z)=>a+z,0),open:x.trades.filter(z=>counted(z)&&z.status==='open'&&z.sit!=='skip').length}});const n=o.reduce((a,x)=>a+x.n,0);return{list:o,n,ne:+o.reduce((a,x)=>a+x.ne,0).toFixed(1),win:n?Math.round(o.reduce((a,x)=>a+x.win,0)/n*100):null,avg:n?o.reduce((a,x)=>a+x.sum,0)/n:null}}
 async function fetchPeers(ps){const r=await ai(`You are a sharp equity research analyst. Today is ${today()}. Search the web for news from the last 5 days that can clearly move the share price of each of these Indian companies:
 ${ps.map(s=>`- ${s.main.symbol}: ${s.main.name} (${s.main.sector})${s.news.length?'. Already known, skip: '+s.news.slice(0,8).map(n=>n.headline).join(' | '):''}`).join('\n')}
 ${offText(ps.map(s=>s.main.symbol))}${priceAsk(ps)}${(()=>{const l=ps.flatMap(x=>pickLessons(x).slice(0,3).map(z=>z.replace('- [','- ['+x.main.symbol+', ')));return l.length?'Lessons from past mistakes (use them):\n'+l.join('\n')+'\n':''})()}Judge "surprise" and "expected" ONLY from what was known BEFORE the market reacted; do not use how the price moved afterwards. Expected move is over 1 week.
@@ -1207,11 +1275,11 @@ function reviewPlaybooks(s){s.main.playbooks.filter(p=>!p.result&&daysBetween(p.
 const LINK={calN:20,redN:20,redGain:0.01};
 const hitOf=t=>((t.sit==='up'?1:-1)*num(t.move)>0?1:0);
 // "how sure": pulled toward what really happened (own and practice trades), and only after 20 scored trades
-function sureScale(){const a=Object.values(ST.stocks).flatMap(x=>fairClosed(x)).filter(t=>num(t.p0??t.p)!=null&&num(t.move)!=null);let u=0,v=0;a.forEach(t=>{const q=num(t.p0??t.p)-0.5;u+=q*(hitOf(t)-0.5);v+=q*q});if(a.length<LINK.calN||!v)return{n:a.length,k:1};const w=a.length/(a.length+30);return{n:a.length,k:+(1+w*(clamp(u/v,0,1.3)-1)).toFixed(2)}}
+function sureScale(){const a=Object.values(ST.stocks).flatMap(x=>fairClosed(x,true)).filter(t=>num(t.p0??t.p)!=null&&num(t.move)!=null);let u=0,v=0;a.forEach(t=>{const q=num(t.p0??t.p)-0.5;u+=q*(hitOf(t)-0.5);v+=q*q});if(a.length<LINK.calN||!v)return{n:a.length,k:1};const w=a.length/(a.length+30);return{n:a.length,k:+(1+w*(clamp(u/v,0,1.3)-1)).toFixed(2)}}
 // the red team may cut a bet only after 20 scored trades on which its probabilities were better than the app's
 function redTrust(s){const a=fairClosed(s).filter(t=>t.red&&num(t.red.p)!=null&&num(t.p)!=null&&num(t.move)!=null),b=f=>a.length?mean(a.map(t=>(f(t)-hitOf(t))**2)):null,r=b(t=>t.red.p),p=b(t=>t.p);return{n:a.length,on:a.length>=LINK.redN&&p-r>=LINK.redGain}}
 // lessons for the next news: the 5 newest, then the biggest miss of every other kind of news, then the practice stocks
-function pickLessons(s){const get=x=>[...x.news.filter(n=>len(n.lesson)).map(n=>({l:n.lesson,c:n.category,d:n.date||'',m:n.actual&&n.expected&&n.expected.low!=null&&actFor(n)!=null?Math.abs(actFor(n)-(n.expected.low+n.expected.high)/2):0})),...x.events.filter(e=>len(e.lesson)&&!e.fromNews).map(e=>({l:e.lesson,c:e.category,d:e.date||'',m:e.mistake?3:0}))].sort((a,b)=>a.d<b.d?1:-1);
+function pickLessons(s){const get=x=>[...x.news.filter(n=>len(n.lesson)).map(n=>({l:n.lesson,c:n.category,d:n.date||'',m:n.actual&&n.expected&&n.expected.low!=null&&ownAct(x,n)!=null?Math.abs(ownAct(x,n)-(n.expected.low+n.expected.high)/2):0})),...x.events.filter(e=>len(e.lesson)&&!e.fromNews).map(e=>({l:e.lesson,c:e.category,d:e.date||'',m:e.mistake?3:0}))].sort((a,b)=>a.d<b.d?1:-1);
   const out=[],add=(x,tag)=>{if(x&&out.length<14&&!out.some(o=>simText(o.l,x.l)>=0.6))out.push({...x,tag})},own=get(s);own.slice(0,5).forEach(x=>add(x));const seen=new Set(out.map(x=>x.c));[...own.slice(5)].sort((a,b)=>b.m-a.m).forEach(x=>{if(!seen.has(x.c)){seen.add(x.c);add(x)}});
   if(!s.main.peer)Object.values(ST.stocks).filter(x=>x.main.peer).flatMap(x=>get(x).map(z=>({...z,sym:x.main.symbol}))).sort((a,b)=>a.d<b.d?1:-1).slice(0,3).forEach(x=>add(x,x.sym));
   return out.map(x=>`- [${catName(x.c)}${x.tag?', learned on '+x.tag:''}] ${String(x.l).slice(0,300)}`)}
@@ -1220,11 +1288,11 @@ function researchText(s){const m=s.main,d=k=>String(m.dossier[k]?.text||'').repl
   Object.values(m.studyNotes||{}).forEach(n=>{const w=String(n&&n.text||'').match(/So what:\s*([^\n]+)/i);if(w)L.push('Finding: '+w[1].trim().slice(0,200))});return L.length?`My own research on this stock (background to judge how important the news is; some may be old, so check facts):\n${L.join('\n').slice(0,5000)}\n`:''}
 const playText=s=>{const a=s.main.playbooks.filter(p=>p.result).slice(-4);return a.length?`Your earlier playbooks and what really happened (learn from them, and set the ranges accordingly):\n${a.map(p=>`- ${p.name} ${p.date}: ${p.cases.map(c=>`${c.k} ${c.low} to ${c.high}%`).join(', ')}; result was ${p.result.surprise||'unknown'}, next day ${p.result.m1}% (${p.result.k?'matched the '+p.result.k+' case':'outside all three cases'}${p.implied?`; options priced in ${p.implied}%`:''})`).join('\n')}\n`:''};
 function learnLinks(s){const c=sureScale(),r=redTrust(s),pl=s.main.playbooks.filter(p=>p.result).length,cal=aiCal(s),notes=researchText(s)?1:0,les=pickLessons(s).length,peerL=Object.values(ST.stocks).filter(x=>x.main.peer).flatMap(x=>x.news).filter(n=>len(n.lesson)).length;
-  return[['One day\'s move shared by its news',true,(()=>{const v=[...dayShares(s).sh.values()];return v.filter(x=>x===0).length+' repeats left out'})()],['Research notes help judge news',!!notes,notes?'in use':'waiting for study notes'],['Lessons from mistakes',les>0,les?les+' in use':'none yet'],['Lessons from practice stocks',peerL>0,peerL?peerL+' learned':'none yet'],['Forecast size corrected',cal.k!==1,cal.k!==1?'now ×'+cal.k.toFixed(2):'needs 3 results'],['"How sure" corrected',c.n>=LINK.calN,c.n>=LINK.calN?'now ×'+c.k:`${c.n} of ${LINK.calN} trades`],['Red team can cut bets',r.on,r.on?'earned':r.n<LINK.redN?`${r.n} of ${LINK.redN} trades`:'not better than the app'],['Past playbooks improve the next',pl>0,pl?pl+' in use':'after the first result'],['Option choice learns from real prices',realStats(s).n>0,realStats(s).n+' results']]}
+  return[['One price move is counted only once',true,(()=>{const o=onceTable(s);return o.items+' news items, '+o.repeats+' repeats left out'})()],['Research notes help judge news',!!notes,notes?'in use':'waiting for study notes'],['Lessons from mistakes',les>0,les?les+' in use':'none yet'],['Lessons from practice stocks',peerL>0,peerL?peerL+' learned':'none yet'],['Forecast size corrected',cal.k!==1,cal.k!==1?'now ×'+cal.k.toFixed(2):'needs 3 results'],['"How sure" corrected',c.n>=LINK.calN,c.n>=LINK.calN?'now ×'+c.k:`${c.n} of ${LINK.calN} trades`],['Red team can cut bets',r.on,r.on?'earned':r.n<LINK.redN?`${r.n} of ${LINK.redN} trades`:'not better than the app'],['Past playbooks improve the next',pl>0,pl?pl+' in use':'after the first result'],['Option choice learns from real prices',realStats(s).n>0,realStats(s).n+' results']]}
 function linksHTML(s){return s.main.peer?'':`<h2>What feeds the learning</h2><p class="mute sm">Each result changes the next forecast or bet. Some links switch on only after enough proof, so the app does not learn from luck.</p>${learnLinks(s).map(([t,on,d])=>`<div class="gate"><span class="${on?'ok':'mute'}">${on?'✓':'…'}</span><span>${esc(t)}</span><span class="sm mute">${esc(d)}</span></div>`).join('')}`}
 /* ---------- cumulative win rate: every fair trade since the start, wins and losses ---------- */
 function winRates(s){const w=a=>({n:a.length,win:a.filter(x=>x>0).length}),b=w(fairClosed(s).map(t=>t.pnl)),pc=practice(),p={n:pc.n,win:pc.list.reduce((a,x)=>a+x.win,0)},o=w(s.trades.filter(t=>counted(t)&&t.real&&t.real.ret!=null).map(t=>t.real.ret)),r=rehearsals(s);
-  return[['BSE paper trades',b],['Practice stocks',p],['BSE and practice together',{n:b.n+p.n,win:b.win+p.win}],['BSE options at real prices',o],['Big trade rehearsals',{n:r.n,win:r.wins}]].map(([name,x])=>({name,n:x.n,win:x.win,loss:x.n-x.win,rate:x.n?Math.round(x.win/x.n*100):null}))}
+  return[['BSE paper trades',b],['Practice stocks',p],['Late entries (part of the BSE trades)',w(fairClosed(s).filter(t=>t.le).map(t=>t.pnl))],['Small learning trades (all stocks, not in the score)',w(Object.values(ST.stocks).flatMap(x=>fairClosed(x,true).filter(t=>t.learn).map(t=>t.pnl)))],['BSE and practice together',{n:b.n+p.n,win:b.win+p.win}],['BSE options at real prices',o],['Big trade rehearsals',{n:r.n,win:r.wins}]].map(([name,x])=>({name,n:x.n,win:x.win,loss:x.n-x.win,rate:x.n?Math.round(x.win/x.n*100):null}))}
 function winHTML(s){if(s.main.peer)return '';return `<h2>Cumulative win rate</h2><p class="mute sm">All fair trades since the start, after costs. The line over time is in “Win rate over time” below.</p><div class="tw"><table><tr><th>Trades</th><th>Win rate</th><th>Won</th><th>Lost</th></tr>${winRates(s).map(x=>`<tr><td>${esc(x.name)}</td><td><b>${x.rate==null?'—':x.rate+'%'}</b></td><td>${x.win}</td><td>${x.loss}</td></tr>`).join('')}</table></div>`}
 /* ---------- screens for the parts above ---------- */
 const rup=n=>(n<0?'−':'')+'₹'+Math.abs(Math.round(n)).toLocaleString('en-IN');
@@ -1321,7 +1389,7 @@ async function autoRun(mode){const rep={mode,at:new Date().toISOString(),day:tod
     if(mode==='close'&&!(hasToday('stock')&&hasToday('index'))&&!(feedDone('stock')&&feedDone('index')))await step('prices',()=>fetchQuotes(()=>{}));
     await step('news',()=>fetchNews(()=>{}));
     processPending(s);
-    if(!low)for(const t of s.trades.filter(t=>counted(t)&&t.status==='open'&&t.sit!=='skip'&&num(t.p)!=null&&!t.red&&nowMs()<reactStart(t.date)).slice(0,2))if(timeLeft())await step('red team',()=>redTeam(s,t).then(()=>1));
+    if(!low)for(const t of s.trades.filter(t=>strict(t)&&t.status==='open'&&t.sit!=='skip'&&num(t.p)!=null&&!t.red&&nowMs()<reactStart(entOf(t))).slice(0,2))if(timeLeft())await step('red team',()=>redTeam(s,t).then(()=>1));
     if(mode==='close'){
       const left=s.news.filter(n=>!n.actual&&n.status!=='dismissed'&&daysBetween(n.date||today(),today())>=4&&!seriesCovers(s,n.date)).sort(byDate).slice(0,2);
       for(const n of left)if(timeLeft())await step('outcome',()=>aiOutcome(s,n,()=>{}));
@@ -1345,15 +1413,15 @@ async function autoRun(mode){const rep={mode,at:new Date().toISOString(),day:tod
     rep.stocks.push({id:s.main.id,name:s.main.name,index:s.main.index||'Nifty 50',
       close:(()=>{const r=rowsFor(s,'stock'),ix=new Map(rowsFor(s,'index'));const a=r[r.length-1],b=r[r.length-2];return a?{date:a[0],close:a[1],idx:ix.get(a[0])??null,prev:b?{date:b[0],close:b[1],idx:ix.get(b[0])??null}:null}:null})(),
       newNews:s.news.filter(n=>!newsBefore.has(n.id)).map(n=>({headline:n.headline,date:n.date,category:n.category,surprise:n.surprise,expected:n.expected,threat:n.threat,source:n.source,hs:!!n.hs})),
-      opened:s.trades.filter(t=>t.auto&&!before.has(t.id)).map(t=>({date:t.date,headline:t.headline,sit:t.sit,v:t.v,strat:t.strat&&STRATS[t.strat.k]?STRATS[t.strat.k].name:null,known:beforeText(t,t.deal),noOpt:!!(t.deal&&t.deal.none),counted:counted(t)})),
-      scored:s.trades.filter(t=>t.auto&&t.status==='closed'&&!closedBefore.has(t.id)).map(t=>({date:t.date,headline:t.headline,sit:t.sit,move:t.move,raw:t.raw,vsIndex:!!t.vsIndex,pnl:t.pnl,win:t.win,counted:counted(t),optRet:t.optRet})),
+      opened:s.trades.filter(t=>t.auto&&!before.has(t.id)).map(t=>({date:t.date,headline:t.headline,sit:t.sit,v:t.v,strat:t.strat&&STRATS[t.strat.k]?STRATS[t.strat.k].name:null,known:beforeText(t,t.deal),noOpt:!!(t.deal&&t.deal.none),counted:counted(t),ent:entOf(t),old:!!t.old,same:!!t.same,learn:!!t.learn,lateInfo:lateText(t)})),
+      scored:s.trades.filter(t=>t.auto&&t.status==='closed'&&!closedBefore.has(t.id)).map(t=>({date:t.date,headline:t.headline,sit:t.sit,move:t.move,raw:t.raw,vsIndex:!!t.vsIndex,pnl:t.pnl,win:t.win,counted:counted(t),optRet:t.optRet,le:!!t.le,learn:!!t.learn,from:t.from||null,to:t.to||null,how:t.how||null})),
       newLessons:s.news.filter(n=>len(n.lesson)&&!lessonsBefore.has(n.id)).map(n=>({headline:n.headline,lesson:n.lesson,why:n.postmortem||''})),
       allLessons:[...new Set([...s.news.filter(n=>len(n.lesson)).map(n=>n.lesson),...s.events.filter(e=>len(e.lesson)&&!e.fromNews).map(e=>e.lesson)])].slice(-5),
       studied,ready:{score:rs.score,raw:rs.raw,level:rs.level,streak:rs.streak,parts:rs.parts,moves:rs.moves,prev:rs.prev},mastery:mastery(s),
       fund:(()=>{const v=fundView(s);return{...v,book:{...v.book,curve:undefined},open:s.trades.filter(t=>counted(t)&&t.status==='open'&&num(t.size)>0).slice(0,6).map(t=>({headline:t.headline,sit:t.sit,size:t.size,risk:t.risk,p:t.p,red:t.red||null}))}})(),
       lab:{links:learnLinks(s),wins:winRates(s),opt:s.main.optMkt||null,real:realStats(s),filings:filings().filter(f=>f.sym==='BSE'||f.sym==='SEBI').filter(f=>f.at>=addDays(today(),-1)).slice(0,6),play:s.main.playbooks.filter(p=>p.date>=today()||(p.result&&daysBetween(p.date,today())<=7)).slice(-1)[0]||null,exits:s.main.exits||null,mood:moodAt(s,addDays(today(),1)),practice:practice(),reh:(()=>{const r=rehearsals(s);return{n:r.n,wins:r.wins,sum:r.sum,open:r.open.length}})()},
       scoreTrend:(s.main.learnLog||[]).slice(-7).map(x=>({date:x.date,score:x.score})),
-      allTime:(()=>{const au=s.trades.filter(t=>t.auto),sc=au.filter(t=>counted(t)&&t.status==='closed'&&t.sit!=='skip');return{since:s.main.created||((s.main.learnLog||[])[0]||{}).date||'',news:s.news.length,events:s.events.length,made:au.length,fair:au.filter(t=>counted(t)).length,scored:sc.length,wins:sc.filter(t=>t.win).length,lessons:s.news.filter(n=>len(n.lesson)).length+s.events.filter(e=>len(e.lesson)&&!e.fromNews).length,quizzes:(s.main.quiz||[]).length}})(),
+      allTime:(()=>{const au=s.trades.filter(t=>t.auto),sc=au.filter(t=>strict(t)&&t.status==='closed'&&t.sit!=='skip');return{since:s.main.created||((s.main.learnLog||[])[0]||{}).date||'',news:s.news.length,events:s.events.length,made:au.length,fair:au.filter(t=>counted(t)).length,scored:sc.length,wins:sc.filter(t=>t.win).length,lessons:s.news.filter(n=>len(n.lesson)).length+s.events.filter(e=>len(e.lesson)&&!e.fromNews).length,quizzes:(s.main.quiz||[]).length}})(),
       live:liveStats(s),vs:baselines(s),learnToday:(s.main.learnLog||[]).slice(-1)[0]||null,learnBefore:(s.main.learnLog||[]).filter(x=>x.date<today()).slice(-1)[0]||null,
       open:s.trades.filter(t=>t.auto&&t.status==='open').length,events:s.events.length,news:s.news.length,
       next:(s.main.calendar||[]).filter(e=>e.date>=today()).slice(0,3)})}

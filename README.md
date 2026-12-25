@@ -29,11 +29,11 @@ Never put the API key in the code or in chat.
 
 ## How it learns
 
-1. **Cues**: each event is split into cues: type, surprise, crowd mood, macro regime, run-up before it, and what the AI predicted.
+1. **Cues**: each event is split into cues: type, surprise, crowd mood, macro regime, good or bad news after a big run, size of the surprise, and what the AI predicted.
 2. **Brain**: Rescorla–Wagner associative learning. The predicted move is the sum of the cues' strengths; after each real outcome, the prediction error adjusts every cue present.
 3. **AI calibration**: tracks whether AI impact estimates run too big or too small and corrects them. Lessons from past mistakes go into every new news search.
-4. **Ensemble**: AI, brain and history are weighted by their track record.
-5. **Decisions**: for each news item the app goes long, short or stands aside, and picks an option strategy. Decisions use only information from before the news date. News first found more than 3 days late is marked "late" and not counted in the win rate.
+4. **Ensemble**: AI, brain and history are weighted by their track record. The brain and history get a bigger say only as they see more news of the same kind.
+5. **Decisions**: for each news item the app goes long, short or stands aside, and picks an option strategy. Every trade starts at the next market open after the decision (see "One price move counts once").
 6. **Strategy learning**: every scored decision is replayed with all 10 option strategies, so the app learns which ones work for this stock.
 7. **Backtest**: a walk-forward replay of past events to build the base of learning from past years.
 
@@ -118,7 +118,7 @@ The Cloudflare site saves everything in a D1 database (`deep-study-data`, bindin
 - `keep_vars: true` stops GitHub builds from removing dashboard variables. Put the API key in as a **Secret**.
 
 ## Accuracy rules
-- A paper decision counts only if it was made before the market could react (before 9:15 am India time on the news's reaction day), and only one decision counts per reaction day.
+- A paper trade is entered at the first market open after the decision and measured from that opening price. Only one trade counts per entry day.
 - The reaction day is the day the news came out if before 3:30 pm on a trading day, else the next trading day.
 - The AI must judge surprise and expected impact without looking at the price reaction; items found after the reaction started are flagged (`hs`) and their AI view is not used to learn or calibrate.
 - Learning and scoring use the same measure: the move against the index when the index close is known (over exactly the same days), else the plain move. A 0.1% cost is taken off every trade, and 2% spreads off simulated option legs.
@@ -197,9 +197,19 @@ Repeated news counts once, and a day's price move is split among that day's item
 - A run uses a reply that is fresh (news: 4 hours, the rest: 30 hours) and asks the API only for what is missing. When the plan ends, the API does everything again; nothing to change.
 - Calls made from the open app, and the red team check of a trade made in the same run, always use the API.
 
+## One price move counts once
+
+News comes almost every day, so the 1-week windows of different items overlap. Before December 25, 2026 one jump was taught to every item around it.
+
+- **Learning:** each trading day's move against the index, less the stock's normal daily drift, is given out only once. It is split between the items that are still fresh, by how important each looked, and half as much for every day of age. Repeats of a story get nothing. The same share is used to calibrate the AI and to mark mistakes.
+- **Entry:** what the price did before the entry is never counted for or against a trade. A run-up before the news is no cue by itself.
+- **Late news:** up to 3 trading days old, it can still be traded. Left = expected move, less what this item has already moved the price, less the time that has passed. It needs to reach the trade bar like any other. Older news is only used for learning. Market holidays do not make news late.
+- **Learning trades:** when no signal of a day reaches the trade bar, the app takes one trade on a weaker signal (0.5% or more) for one week. They feed the option choice, the exit rules and the "how sure" correction, have their own win rate, and never count for readiness, the fund tests or the paper book.
+- **Proof:** trades that overlap in time are counted as fewer separate trades (`sepCount`) in the readiness score, the fund tests and the comparison with simple rules. Past events count by different news days.
+
 ## What the app knows before each trade
 
-- **Run-up:** the move over the 20 trading days that ended before the news, also against the index. The same rule is used for past events and for new trades. No price from the reaction day or later is used. If the long price history is missing, NSE's closing prices from the option file fill in.
+- **Run-up:** the move over the 20 trading days that ended before the news, also against the index. It is background: it belongs to earlier news. The same rule is used for past events and for new trades. No price from the reaction day or later is used. If the long price history is missing, NSE's closing prices from the option file fill in.
 - **Size of the surprise:** actual number against the expected number, worked out by the app. When no analyst number exists (for example a SEBI rule), Claude's own 0 to 3 mark is used. Past results are filled in by the weekly study.
 - **Analyst numbers:** the last saved numbers that are not empty go into the news question.
 - **Option prices:** each trade compares the app's expected move with the move option prices allow. If a strategy costs too much, the best-priced one is used, or none.

@@ -55,6 +55,7 @@ const D = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
     else if (/Answer these questions using ONLY/.test(p)) out = { answers: [0, 1, 2, 3, 0] };
     else if (/official daily closing prices/.test(p)) out = { stock: [{ date: D, close: 4400 }], index: [{ date: D, close: 26000 }] };
     else if (/each of these Indian companies/.test(p)) out = { items: [{ symbol: 'MCX', published: D, time: '18:00', headline: 'MCX monthly turnover jumps 30%', category: 'volumes', summary: 'x', surprise: 'positive', expected: { dir: 'up', low: 2, high: 5, horizon: '1 week', conf: 'medium', why: 'x' }, source: 'https://example.com/m' }] };
+    else if (/risk officer of a fund/.test(p)) out = { p: 0.45, why: 'x' };
     else if (/latest news and updates/.test(p)) out = { items: [{ published: D, time: '18:30', headline: (global.HEADLINE || 'SEBI board clears new expiry rules'), category: 'sebi', summary: 'x', surprise: 'positive', expected: { dir: 'up', low: 2, high: 5, horizon: '1 week', conf: 'medium', why: 'x' }, threat: '', source: 'https://example.com/a' }] };
     else if (/current market expectations/.test(p)) out = { asOf: D, price: 4400, atmIv: 48, mood: 'optimistic', nextEvent: { name: 'Q3 results', date: '2027-01-30' } };
     else if (/scheduled events/.test(p)) out = { events: [{ date: '2027-01-30', name: 'Q3 results', category: 'results', why: 'x', confirmed: true }] };

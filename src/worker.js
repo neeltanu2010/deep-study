@@ -391,10 +391,10 @@ async function yahooRows(sym, ctr) {
       const r = await fetch(`https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=5y&interval=1d`, { headers: { 'user-agent': 'Mozilla/5.0 (compatible; DeepStudy/1.0)', accept: 'application/json' } });
       if (!r.ok) continue;
       const d = await r.json(); const res = d && d.chart && d.chart.result && d.chart.result[0]; if (!res) continue;
-      const ts = res.timestamp || [], cl = (((res.indicators || {}).quote || [])[0] || {}).close || [], off = (res.meta && res.meta.gmtoffset) || 19800;
+      const ts = res.timestamp || [], qt = ((res.indicators || {}).quote || [])[0] || {}, cl = qt.close || [], op = qt.open || [], off = (res.meta && res.meta.gmtoffset) || 19800;
       const map = new Map();
-      ts.forEach((t, i) => { const c = cl[i]; if (c != null && c > 0) map.set(new Date((t + off) * 1000).toISOString().slice(0, 10), +(+c).toFixed(2)); });
-      const today = indiaDay(), done = afterClose(), rows = [...map].filter(r => (done ? r[0] <= today : r[0] < today)).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      ts.forEach((t, i) => { const c = cl[i]; if (c != null && c > 0) { const o = +op[i]; map.set(new Date((t + off) * 1000).toISOString().slice(0, 10), [+(+c).toFixed(2), ...(o > 0 ? [+o.toFixed(2)] : [])]); } });
+      const today = indiaDay(), done = afterClose(), rows = [...map].map(([d, v]) => [d, ...v]).filter(r => (done ? r[0] <= today : r[0] < today)).sort((a, b) => (a[0] < b[0] ? -1 : 1));
       if (rows.length >= 100) return rows;
     } catch (e) {}
   }
@@ -531,7 +531,7 @@ const sitWord = s => (s === 'up' ? 'LONG (expects a rise)' : s === 'down' ? 'SHO
 // The daily email, in easy English, built only from numbers the app computed.
 const pctTxt = v => (v == null ? '-' : v + '%');
 const listNews = (L, arr) => arr.forEach(n => { const e = n.expected || {}; L.push(`- ${n.headline}\n  Market reacts on ${fmtDay(n.date)}. AI expects ${e.dir || '?'} ${e.low != null ? sgn(e.low) + ' to ' + sgn(e.high) : ''} over ${e.horizon || '1 week'} (${e.conf || '?'} confidence).${n.threat ? '\n  WARNING (your kill criteria): ' + n.threat : ''}${n.hs ? '\n  Found after the market could react: not used to judge the AI.' : ''}`); });
-const listTrades = (L, arr) => arr.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)}, expected ${sgn(t.v)}${t.strat ? ', option idea: ' + t.strat : t.noOpt ? ', no option trade (options cost too much for this move)' : ''}.${t.known ? ' Known before the news: ' + t.known + '.' : ''}${t.counted ? '' : ' (Not counted: made after the market could react, or a second trade for the same day.)'}`));
+const listTrades = (L, arr) => arr.forEach(t => L.push(`- ${t.headline}: ${sitWord(t.sit)}${t.learn ? ' (small learning trade)' : ''}, expected ${sgn(t.v)}${t.strat ? ', option idea: ' + t.strat : t.noOpt ? ', no option trade (options cost too much for this move)' : ''}.${t.lateInfo ? ' Late entry: ' + t.lateInfo : ''}${t.known ? ' Known before the news: ' + t.known + '.' : ''}${t.counted ? '' : ' ' + (t.old ? '(Old news: used for learning only.)' : t.same ? '(Not counted: another trade starts at the same market open.)' : '(Not counted.)') + ''}`));
 const stepName = { prices: 'closing prices (AI search)', news: 'news search', outcome: 'price reaction looked up', 'what moved the price': 'cause of a big day looked up', lesson: 'mistake studied, lesson written', expectations: 'market expectations and option IV', calendar: 'events calendar', macro: 'macro map', backtest: 'walk-forward backtest' };
 
 // THE daily master email: everything the app did today and everything so far, in one place.
@@ -584,7 +584,7 @@ function buildMaster(rep, ctx) {
     L.push('');
     L.push('TRADES SCORED TODAY');
     if (!s.scored.length) L.push('- None finished today.');
-    s.scored.forEach(x => L.push(`- ${x.headline}: ${sitWord(x.sit)} -> moved ${sgn(x.move)}${x.vsIndex ? ' versus Nifty' : ''}; after costs ${sgn(x.pnl)} = ${x.win ? 'WIN' : 'LOSS'}${x.counted ? '' : ' (not counted)'}${x.optRet != null ? `; option strategy (simulated) ${sgn(x.optRet)} on risk` : ''}.`));
+    s.scored.forEach(x => L.push(`- ${x.headline}: ${sitWord(x.sit)} -> moved ${sgn(x.move)}${x.vsIndex ? ' versus Nifty' : ''}; after costs ${sgn(x.pnl)} = ${x.win ? 'WIN' : 'LOSS'}${x.counted ? (x.learn ? ' (learning trade)' : '') : ' (not counted)'}${x.optRet != null ? `; option strategy (simulated) ${sgn(x.optRet)} on risk` : ''}.`));
     L.push('');
     // 5. scorecard
     L.push('SCORECARD (fair trades only, since the start)');

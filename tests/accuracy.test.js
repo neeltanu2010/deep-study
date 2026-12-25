@@ -13,7 +13,7 @@ const quotes=days.map((d,i)=>[d,{id:d,date:d,close:+(4000*Math.pow(1.01,i)).toFi
 const N=(id,o)=>[id,{headline:'Headline '+id+' '+Math.random().toString(36).slice(2,8),category:'volumes',summary:'x',surprise:'positive',expected:{dir:'up',low:2,high:4,horizon:'1 week',conf:'medium',why:'x'},status:'new',by:'task',...o}];
 const D=days[20],D1=days[21];
 const news=[
-  N('sameDay',{date:D,fetched:D}),                  // found 4 PM on its own reaction day -> late
+  N('sameDay',{date:D,fetched:D}),                  // found 4 PM on its own reaction day -> late entry
   N('afterClose',{date:D1,fetched:D}),              // evening news, reacts tomorrow -> fair
   N('afterClose2',{date:D1,fetched:D,category:'sebi'}), // another item for the same reaction day -> not counted twice
 ];
@@ -22,7 +22,8 @@ const s1=run(D+'T10:34:00Z',files,'o1');const x=s1.stocks[0];
 ok(!s1.pageErrors.length,'no page errors '+JSON.stringify(s1.pageErrors).slice(0,200));
 const b1=JSON.parse(fs.readFileSync(path.join(tmp,'o1','backup-after.json'))).stocks.BSE;
 const tr=id=>b1.trades.find(t=>t.newsId===id);
-ok(tr('sameDay')&&tr('sameDay').late===true,'news found after its reaction day opened is late');
+ok(tr('sameDay')&&tr('sameDay').late===false&&tr('sameDay').le===true&&tr('sameDay').lateN===1&&tr('sameDay').ent===D1,'news found after its reaction day opened can only enter at the next market open');
+ok(tr('sameDay')&&(tr('sameDay').sit==='skip'||tr('sameDay').same===true),'on-time news takes the trade of that open first; late news is not counted on top');
 ok(tr('afterClose')&&tr('afterClose').late===false&&!tr('afterClose').same,'after-close news decided the evening before is fair');
 ok(tr('afterClose2')&&tr('afterClose2').same===true,'second trade for the same reaction day is not counted');
 ok(b1.news.find(n=>n.id==='sameDay').hs===true&&b1.news.find(n=>n.id==='afterClose').hs===false,'hindsight flag set from when the news was found');

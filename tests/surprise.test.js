@@ -55,7 +55,7 @@ const RD = Date; let OFF = 0; const at = iso => { OFF = RD.parse(iso) - RD.now()
   await run('pre'); const y0 = yahoo; await run('pre'); ok(yahoo === y0, 'the price history is not fetched again when it is up to date (practice stocks included)');
 
   const X = globalThis.__t, s = X.ST.stocks.BSE;
-  const c = X.cuesOf(a); ok(['run:hot', 'rs:hot|positive', 'size:big|positive'].every(k => c.includes(k)), 'a live item carries the same cues as past events: ' + c.filter(k => /^(run|rs|size)/.test(k)).join(', '));
+  const c = X.cuesOf(a); ok(['rs:hot|positive', 'size:big|positive'].every(k => c.includes(k)) && !c.includes('run:hot'), 'a live item carries the same cues as past events, and a price rise alone is no cue: ' + c.filter(k => /^(run|rs|size)/.test(k)).join(', '));
   ok(X.cuesOf(b).includes('size:small|positive'), 'a rule change without numbers uses the AI\'s mark');
   // no look-ahead: changing every price from the reaction day on must change nothing
   const u1 = JSON.stringify(X.runUp(s, '2026-12-01')); s.series.stock.rows.forEach(z => { if (z[0] >= '2026-12-01') z[1] *= 3; }); X.bump(); ok(JSON.stringify(X.runUp(s, '2026-12-01')) === u1 && u1 !== 'null', 'prices from the reaction day on do not touch the run-up');
