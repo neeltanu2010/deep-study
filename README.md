@@ -195,7 +195,9 @@ Repeated news counts once, and a day's price move is split among that day's item
 - Every 2 hours the Worker lists what the next runs will ask (table `asks`; no Claude call, no data change).
 - A scheduled Claude task on the owner's plan reads `asks` and writes its replies to `answers` before the 8:41 am and 4:04 pm runs.
 - A run uses a reply that is fresh (news: 4 hours, the rest: 30 hours) and asks the API only for what is missing. When the plan ends, the API does everything again; nothing to change.
-- Calls made from the open app, and the red team check of a trade made in the same run, always use the API.
+- The news reply also carries the case against each forecast (the red team check), so every trade has it before the market opens.
+- Prepared replies are used first and in every run, whatever its kind; study replies stay good for 30 days, lessons for 7. While the plan answers, an empty API account is only a note.
+- Calls made from the open app always use the API.
 
 ## One price move counts once
 
@@ -206,6 +208,16 @@ News comes almost every day, so the 1-week windows of different items overlap. B
 - **Late news:** up to 3 trading days old, it can still be traded. Left = expected move, less what this item has already moved the price, less the time that has passed. It needs to reach the trade bar like any other. Older news is only used for learning. Market holidays do not make news late.
 - **Learning trades:** when no signal of a day reaches the trade bar, the app takes one trade on a weaker signal (0.5% or more) for one week. They feed the option choice, the exit rules and the "how sure" correction, have their own win rate, and never count for readiness, the fund tests or the paper book.
 - **Proof:** trades that overlap in time are counted as fewer separate trades (`sepCount`) in the readiness score, the fund tests and the comparison with simple rules. Past events count by different news days.
+
+## Five years of past events
+
+- `histBlocks` asks for the past 5 years, half a year at a time (up to 12 items each), chosen by how important they looked and never by how the price moved. Each half is asked once (`main.histP`). The price history gives the real moves.
+- Claude is told the newest saved news (it used to get the oldest 40, so known stories could come back).
+
+## Official filings
+
+- A filing is matched by the company name or by NSE's file name (`BSE1_17122026...`). Fund price (NAV) notices are left out.
+- `feed_log` keeps the last BSE filing and any hole in the feed; a hole of 3 hours or more is shown in the daily email.
 
 ## What the app knows before each trade
 

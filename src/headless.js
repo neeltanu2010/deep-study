@@ -48,6 +48,7 @@ export async function runApp({ db, sample, mode, flags = {} }) {
   const limits = async () => ({ webSearch: true });
   const smp = Object.assign(async (p, o) => sample(p, o), { limits });
   const claude = { headless: true, lowBudget: !!flags.lowBudget, callsLeft: typeof flags.callsLeft === 'function' ? flags.callsLeft : undefined,
+    planned: flags.planned, planOn: !!flags.planOn, asking: !!flags.asking,
     runMinutes: flags.minutes || 0, official: flags.official || null, use: async n => (n === 'db' ? db : n === 'sample' ? smp : null) };
   const G = makeEnv(claude);
   bootApp(G);
